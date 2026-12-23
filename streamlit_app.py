@@ -91,45 +91,37 @@ st.markdown("""
 
 # --- WORLDWIDE LEAGUES & CUPS (ESPN SLUGS) ---
 LEAGUES = {
-    # England
     "Premier League (ENG)": "eng.1",
     "EFL Championship (ENG)": "eng.2",
     "FA Cup (ENG)": "eng.fa",
     "EFL Cup / Carabao Cup (ENG)": "eng.league_cup",
     "FA Community Shield (ENG)": "eng.charity",
-    # Spain
     "LaLiga (ESP)": "esp.1",
     "LaLiga 2 (ESP)": "esp.2",
     "Copa del Rey (ESP)": "esp.copa_del_rey",
     "Supercopa de España (ESP)": "esp.super_cup",
-    # Italy
     "Serie A (ITA)": "ita.1",
     "Serie B (ITA)": "ita.2",
     "Coppa Italia (ITA)": "ita.coppa_italia",
     "Supercoppa Italiana (ITA)": "ita.super_cup",
-    # Germany
     "Bundesliga (GER)": "ger.1",
     "2. Bundesliga (GER)": "ger.2",
     "DFB-Pokal (GER)": "ger.dfb_pokal",
     "DFL-Supercup (GER)": "ger.super_cup",
-    # France
     "Ligue 1 (FRA)": "fra.1",
     "Ligue 2 (FRA)": "fra.2",
     "Coupe de France (FRA)": "fra.coupe_de_france",
     "Trophée des Champions (FRA)": "fra.super_cup",
-    # Other Top European Leagues
     "Eredivisie (NED)": "ned.1",
     "Primeira Liga (POR)": "por.1",
     "Scottish Premiership (SCO)": "sco.1",
     "Belgian Pro League (BEL)": "bel.1",
     "Süper Lig (TUR)": "tur.1",
-    # UEFA Competitions
     "UEFA Champions League": "uefa.champions",
     "UEFA Europa League": "uefa.europa",
     "UEFA Conference League": "uefa.europa.conf",
     "UEFA Super Cup": "uefa.super_cup",
     "UEFA Nations League": "uefa.nations",
-    # Americas
     "MLS (USA)": "usa.1",
     "U.S. Open Cup (USA)": "usa.open",
     "Liga MX (MEX)": "mex.1",
@@ -137,12 +129,10 @@ LEAGUES = {
     "Argentine Primera División (ARG)": "arg.1",
     "Copa Libertadores (CONMEBOL)": "conmebol.libertadores",
     "Copa Sudamericana (CONMEBOL)": "conmebol.sudamericana",
-    # Asia & Middle East
     "Indian Super League (ISL)": "ind.1",
     "Saudi Pro League (KSA)": "ksa.1",
     "J1 League (JPN)": "jpn.1",
     "A-League Men (AUS)": "aus.1",
-    # International
     "FIFA World Cup": "fifa.world",
     "FIFA Club World Cup": "fifa.cwc",
     "International Friendlies": "fifa.friendly",
@@ -189,6 +179,18 @@ def format_match_datetime(iso_date_str, tz_name):
         return dt_local.strftime("%a, %b %d, %Y • %I:%M %p %Z")
     except Exception:
         return iso_date_str[:10]
+
+def get_event_status(ev):
+    """
+    Safely extracts (shortDetail, state) from either ev['status']
+    or ev['competitions'][0]['status'] so KeyError never happens.
+    """
+    comp = (ev.get("competitions") or [{}])[0]
+    status_obj = ev.get("status") or comp.get("status") or {}
+    type_obj = status_obj.get("type") or {}
+    short_detail = type_obj.get("shortDetail") or type_obj.get("description") or "Scheduled"
+    state = type_obj.get("state") or ""
+    return short_detail, state
 
 def get_team_season_events(league_code, team_id):
     """Fetches past and upcoming events for a team in the given competition."""
@@ -439,8 +441,15 @@ with tab_standings_team:
                     t_id = entry["team"]["id"]
                     team_map[t_name] = t_id
                     stats = {st_item["name"]: st_item["displayValue"] for st_item in entry.get("stats", [])}
+                    stats_num = {st_item["name"]: st_item.get("value", 0) for st_item in entry.get("stats", [])}
+                    rank_val = stats_num.get("rank", 999)
+                    pts_val = stats_num.get("points", 0)
+                    gd_val = stats_num.get("pointDifferential", 0)
                     rows.append({
-                        "Pos": stats.get("rank", "-"),
+                        "_sort_rank": rank_val,
+                        "_sort_pts": pts_val,
+                        "_sort_gd": gd_val,
+                        "Pos": int(rank_val) if rank_val != 999 else stats.get("rank", "-"),
                         "Team": t_name,
                         "GP": stats.get("gamesPlayed", "0"),
                         "W": stats.get("wins", "0"),
@@ -449,8 +458,14 @@ with tab_standings_team:
                         "GD": stats.get("pointDifferential", "0"),
                         "Pts": stats.get("points", "0"),
                     })
-                if rows:
-                    st.dataframe(rows, use_container_width=True, hide_index=True)
+                # Sort properly: by rank ascending (or points descending, GD descending)
+                rows.sort(key=lambda r: (r["_sort_rank"], -r["_sort_pts"], -r["_sort_gd"]))
+                display_rows = [
+                    {k: v for k, v in r.items() if not k.startswith("_sort_")}
+                    for r in rows
+                ]
+                if display_rows:
+                    st.dataframe(display_rows, use_container_width=True, hide_index=True)
     except Exception:
         st.info("Standings aren't available for this competition right now.")
 
@@ -485,7 +500,6 @@ with tab_standings_team:
         team_id = team_map[chosen_team]
         comp_code = LEAGUES[chosen_comp_name]
 
-        # Show the selected competition's symbol right here too
         comp_logo = get_league_logo(comp_code)
         if comp_logo:
             st.image(comp_logo, width=48)
@@ -498,37 +512,36 @@ with tab_standings_team:
             events_sorted = sorted(events, key=lambda e: e.get("date", ""), reverse=True)
             match_options = {}
             for ev in events_sorted:
-                ev_id = ev["id"]
+                ev_id = ev.get("id", "")
                 kickoff_str = format_match_datetime(ev.get("date", ""), tz_name)
-                status_desc = ev["status"]["type"]["shortDetail"]
-                state = ev["status"]["type"].get("state", "")
+                status_desc, state = get_event_status(ev)
                 tag = "✅ PAST" if state == "post" else ("🔴 LIVE" if state == "in" else "🕒 UPCOMING")
 
-                comps = ev["competitions"][0]["competitors"]
-                h = next((c for c in comps if c["homeAway"] == "home"), comps[0])
-                a = next((c for c in comps if c["homeAway"] == "away"), comps[1])
+                comps = (ev.get("competitions") or [{}])[0].get("competitors", [])
+                if len(comps) < 2:
+                    continue
+                h = next((c for c in comps if c.get("homeAway") == "home"), comps[0])
+                a = next((c for c in comps if c.get("homeAway") == "away"), comps[1])
                 h_sc = h.get("score", {}).get("displayValue", "-") if isinstance(h.get("score"), dict) else h.get("score", "-")
                 a_sc = a.get("score", {}).get("displayValue", "-") if isinstance(a.get("score"), dict) else a.get("score", "-")
 
-                label = f"{tag} | {kickoff_str} | {h['team']['displayName']} {h_sc}-{a_sc} {a['team']['displayName']} ({status_desc})"
+                h_name = h.get("team", {}).get("displayName", "Home")
+                a_name = a.get("team", {}).get("displayName", "Away")
+                venue_name = (ev.get("competitions") or [{}])[0].get("venue", {}).get("fullName", "")
+
+                label = f"{tag} | {kickoff_str} | {h_name} {h_sc}-{a_sc} {a_name} ({status_desc})"
                 match_options[label] = (
-                    ev_id,
-                    h['team']['displayName'],
-                    a['team']['displayName'],
-                    h_sc,
-                    a_sc,
-                    status_desc,
-                    kickoff_str,
-                    ev["competitions"][0].get("venue", {}).get("fullName", "")
+                    ev_id, h_name, a_name, h_sc, a_sc, status_desc, kickoff_str, venue_name
                 )
 
-            selected_label = st.selectbox(
-                f"3️⃣ Pick a Match ({len(match_options)} found this season):",
-                list(match_options.keys())
-            )
-            ev_id, hn, an, hs, as_, st_txt, ko_str, vn = match_options[selected_label]
-            st.divider()
-            render_match_center(comp_code, ev_id, hn, an, hs, as_, st_txt, ko_str, vn)
+            if match_options:
+                selected_label = st.selectbox(
+                    f"3️⃣ Pick a Match ({len(match_options)} found this season):",
+                    list(match_options.keys())
+                )
+                ev_id, hn, an, hs, as_, st_txt, ko_str, vn = match_options[selected_label]
+                st.divider()
+                render_match_center(comp_code, ev_id, hn, an, hs, as_, st_txt, ko_str, vn)
 
 # ==============================================================================
 # TAB 2: LIVE / RECENT SCOREBOARD
@@ -542,16 +555,18 @@ with tab_matches:
             st.info(f"No matches scheduled right now for **{selected_league}**. Use the **Standings & Team Matches** tab to see all past matches this season!")
         else:
             for event in events:
-                ev_id = event["id"]
+                ev_id = event.get("id", "")
                 kickoff_str = format_match_datetime(event.get("date", ""), tz_name)
-                comp = event["competitions"][0]
-                status = event["status"]["type"]["shortDetail"]
+                comp = (event.get("competitions") or [{}])[0]
+                status, _ = get_event_status(event)
                 venue = comp.get("venue", {}).get("fullName", "")
-                teams = comp["competitors"]
-                home = next((t for t in teams if t["homeAway"] == "home"), teams[0])
-                away = next((t for t in teams if t["homeAway"] == "away"), teams[1])
-                h_name = home["team"]["displayName"]
-                a_name = away["team"]["displayName"]
+                teams = comp.get("competitors", [])
+                if len(teams) < 2:
+                    continue
+                home = next((t for t in teams if t.get("homeAway") == "home"), teams[0])
+                away = next((t for t in teams if t.get("homeAway") == "away"), teams[1])
+                h_name = home.get("team", {}).get("displayName", "Home")
+                a_name = away.get("team", {}).get("displayName", "Away")
                 h_score = home.get("score", "0")
                 a_score = away.get("score", "0")
 
