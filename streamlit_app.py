@@ -28,6 +28,16 @@ st.markdown("""<style>
 .form-w { background: #1e8e3e; }
 .form-d { background: #5f6368; }
 .form-l { background: #d93025; }
+.bracket-wrap { display: flex; gap: 24px; overflow-x: auto; padding: 14px 6px 20px 6px; align-items: stretch; }
+.bracket-round { min-width: 240px; flex: 1; display: flex; flex-direction: column; justify-content: space-around; gap: 14px; }
+.bracket-round-title { text-align: center; color: #00d2ff; font-weight: 800; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.06em; padding-bottom: 6px; border-bottom: 2px solid rgba(0,210,255,0.35); margin-bottom: 4px; }
+.bracket-match { background: #1a1d24; border: 1px solid rgba(255,255,255,0.14); border-radius: 10px; overflow: hidden; }
+.bracket-meta { background: rgba(255,255,255,0.05); color: #9aa0a6; font-size: 0.72rem; padding: 4px 10px; display: flex; justify-content: space-between; }
+.bracket-team { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-top: 1px solid rgba(255,255,255,0.06); font-size: 0.88rem; }
+.bracket-team-left { display: flex; align-items: center; gap: 8px; }
+.bracket-crest { width: 20px; height: 20px; object-fit: contain; }
+.bracket-winner { color: #00e676; font-weight: 800; }
+.bracket-score { font-weight: 800; min-width: 18px; text-align: right; }
 .match-card { background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 12px; padding: 14px 18px; margin-bottom: 10px; }
 .score-pill { background: #1c2541; border: 1px solid #00d2ff; color: #ffffff; padding: 6px 14px; border-radius: 10px; font-size: 1.5rem; font-weight: 800; text-align: center; }
 .status-badge { display: inline-block; background: #00b09b; color: #0b132b; font-weight: 700; padding: 2px 10px; border-radius: 999px; font-size: 0.78rem; margin-top: 6px; }
@@ -202,6 +212,108 @@ def get_team_season_events(league_code, team_id):
             continue
     return all_events
 
+def get_knockout_events(league_code):
+    """Fetches matches for knockout cups across the current and previous year."""
+    current_year = datetime.now().year
+    urls = [
+        f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/scoreboard",
+        f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/scoreboard?dates={current_year}0101-{current_year}1231",
+        f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/scoreboard?dates={current_year - 1}0101-{current_year - 1}1231",
+    ]
+    seen_ids = set()
+    events = []
+    for url in urls:
+        try:
+            data = fetch_json(url)
+            for ev in data.get("events", []):
+                ev_id = ev.get("id")
+                if ev_id and ev_id not in seen_ids:
+                    seen_ids.add(ev_id)
+                    events.append(ev)
+        except Exception:
+            continue
+    return events
+
+def _round_sort_key(round_name):
+    n = round_name.lower()
+    if "round of 32" in n or "first" in n or "1st" in n:
+        return 1
+    if "round of 16" in n or "second" in n or "2nd" in n:
+        return 2
+    if "quarter" in n:
+        return 3
+    if "semi" in n:
+        return 4
+    if "third" in n or "3rd" in n:
+        return 5
+    if "final" in n:
+        return 6
+    return 0
+
+def render_knockout_bracket(league_code, league_name, tz_name, team_map):
+    """Renders a visual horizontal knockout bracket grouped by round."""
+    st.caption(f"Knockout Bracket — **{league_name}**")
+    events = get_knockout_events(league_code)
+    if not events:
+        st.info(f"No bracket matches found for **{league_name}** right now.")
+        return
+
+    events.sort(key=lambda e: e.get("date", ""))
+    rounds = {}
+    for ev in events:
+        comp = (ev.get("competitions") or [{}])[0]
+        for c in comp.get("competitors", []):
+            t_obj = c.get("team", {})
+            if t_obj.get("displayName") and t_obj.get("id"):
+                team_map[t_obj["displayName"]] = t_obj["id"]
+
+        round_name = ""
+        notes = comp.get("notes") or ev.get("notes") or []
+        if notes:
+            round_name = notes[0].get("headline", "")
+        if not round_name:
+            round_name = (ev.get("season") or {}).get("slug", "").replace("-", " ").title()
+        if not round_name:
+            round_name = "Matches"
+
+        rounds.setdefault(round_name, []).append(ev)
+
+    sorted_round_names = sorted(rounds.keys(), key=_round_sort_key)
+
+    cols_html = ""
+    for r_name in sorted_round_names:
+        matches_html = ""
+        for ev in rounds[r_name]:
+            comp = (ev.get("competitions") or [{}])[0]
+            comps = comp.get("competitors", [])
+            if len(comps) < 2:
+                continue
+            h = next((c for c in comps if c.get("homeAway") == "home"), comps[0])
+            a = next((c for c in comps if c.get("homeAway") == "away"), comps[1])
+
+            h_name = h.get("team", {}).get("shortDisplayName") or h.get("team", {}).get("displayName", "TBD")
+            a_name = a.get("team", {}).get("shortDisplayName") or a.get("team", {}).get("displayName", "TBD")
+            h_logo = h.get("team", {}).get("logo", "")
+            a_logo = a.get("team", {}).get("logo", "")
+            h_sc = h.get("score", "-")
+            a_sc = a.get("score", "-")
+            h_win = h.get("winner", False)
+            a_win = a.get("winner", False)
+
+            status_txt, _ = get_event_status(ev)
+            ko_short = format_match_datetime(ev.get("date", ""), tz_name).split("•")[0].strip()
+
+            h_cls = "bracket-winner" if h_win else ""
+            a_cls = "bracket-winner" if a_win else ""
+            h_img = f'<img src="{h_logo}" class="bracket-crest" />' if h_logo else ""
+            a_img = f'<img src="{a_logo}" class="bracket-crest" />' if a_logo else ""
+
+            matches_html += f'<div class="bracket-match"><div class="bracket-meta"><span>{ko_short}</span><span>{status_txt}</span></div><div class="bracket-team {h_cls}"><div class="bracket-team-left">{h_img}<span>{h_name}</span></div><span class="bracket-score">{h_sc}</span></div><div class="bracket-team {a_cls}"><div class="bracket-team-left">{a_img}<span>{a_name}</span></div><span class="bracket-score">{a_sc}</span></div></div>'
+
+        cols_html += f'<div class="bracket-round"><div class="bracket-round-title">{r_name}</div>{matches_html}</div>'
+
+    st.markdown(f'<div class="bracket-wrap">{cols_html}</div>', unsafe_allow_html=True)
+
 def get_match_summary(league_code, event_id):
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/summary?event={event_id}"
     try:
@@ -369,16 +481,16 @@ logo_html = f'<img src="{league_logo}" class="hero-logo" alt="{selected_league} 
 st.markdown(f'<div class="hero-banner">{logo_html}<div><h1>World Soccer Hub</h1><p>Viewing: <strong>{selected_league} ({selected_country})</strong> • Times in <strong>{selected_tz_label}</strong></p></div></div>', unsafe_allow_html=True)
 
 tab_standings_team, tab_matches, tab_game = st.tabs([
-    "🏆 Standings & Team Matches",
+    "🏆 Standings / Bracket & Team Matches",
     "📺 Live / Recent Scoreboard",
     "🎮 Penalty Game"
 ])
 
 # ==============================================================================
-# TAB 1: REAL-STYLE STANDINGS + TEAM MATCHES
+# TAB 1: REAL-STYLE STANDINGS OR AUTOMATIC KNOCKOUT BRACKET + TEAM MATCHES
 # ==============================================================================
 with tab_standings_team:
-    st.subheader(f"🏆 {selected_league} Standings")
+    st.subheader(f"🏆 {selected_league}")
 
     team_map = {}
     standings_url = f"https://site.web.api.espn.com/apis/v2/sports/soccer/{league_code}/standings"
@@ -386,7 +498,7 @@ with tab_standings_team:
         s_data = fetch_json(standings_url)
         children = s_data.get("children", [])
         if not children:
-            st.info("Standings aren't available for this competition (knockout cups don't have a league table). Use the team selector below!")
+            render_knockout_bracket(league_code, selected_league, tz_name, team_map)
         else:
             for group in children:
                 st.markdown(f"**{group.get('name', 'League Table')}**")
@@ -432,7 +544,6 @@ with tab_standings_team:
 
                 rows.sort(key=lambda r: (r["_sort_rank"], -r["_sort_pts"], -r["_sort_gd"]))
 
-                # Build flat single-line HTML rows so Streamlit never renders them as code blocks
                 html_rows = ""
                 for r in rows:
                     img_tag = f'<img src="{r["logo"]}" class="team-crest" alt="{r["name"]}" />' if r["logo"] else ""
@@ -442,7 +553,7 @@ with tab_standings_team:
                 table_html = f'<div class="standings-wrap"><table class="standings-table"><thead><tr><th class="col-club">Club</th><th>MP</th><th>W</th><th>D</th><th>L</th><th>GF</th><th>GA</th><th>GD</th><th>Pts</th><th>Last 5</th></tr></thead><tbody>{html_rows}</tbody></table></div>'
                 st.markdown(table_html, unsafe_allow_html=True)
     except Exception:
-        st.info("Standings aren't available for this competition right now.")
+        render_knockout_bracket(league_code, selected_league, tz_name, team_map)
 
     if not team_map:
         try:
@@ -461,7 +572,7 @@ with tab_standings_team:
     st.subheader("🛡️ Select a Team to View Past Matches This Season & Match Center")
 
     if not team_map:
-        st.info("Pick a main league in the sidebar to browse teams.")
+        st.info("No teams available to select for this competition right now.")
     else:
         col_a, col_b = st.columns(2)
         with col_a:
@@ -520,7 +631,7 @@ with tab_matches:
         data = fetch_json(scoreboard_url)
         events = data.get("events", [])
         if not events:
-            st.info(f"No matches scheduled right now for **{selected_league}**. Use the **Standings & Team Matches** tab to see all past matches this season!")
+            st.info(f"No matches scheduled right now for **{selected_league}**. Use the **Standings / Bracket & Team Matches** tab to see all past matches this season!")
         else:
             for event in events:
                 ev_id = event.get("id", "")
