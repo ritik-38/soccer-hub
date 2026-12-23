@@ -33,6 +33,85 @@ st.markdown("""
     }
     .hero-banner h1 { margin: 0; color: #ffffff; font-size: 2rem; }
     .hero-banner p { margin: 4px 0 0 0; color: #d9f9f4; font-size: 0.95rem; }
+
+    /* Real-style Standings Table */
+    .standings-wrap {
+        background: #1a1d24;
+        border: 1px solid rgba(255,255,255,0.10);
+        border-radius: 12px;
+        overflow-x: auto;
+        margin-bottom: 16px;
+    }
+    .standings-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        color: #e8eaed;
+        font-size: 0.92rem;
+    }
+    .standings-table th {
+        text-align: center;
+        color: #9aa0a6;
+        font-weight: 600;
+        padding: 12px 10px;
+        border-bottom: 1px solid rgba(255,255,255,0.12);
+        font-size: 0.82rem;
+    }
+    .standings-table th.col-club,
+    .standings-table td.col-club {
+        text-align: left;
+        min-width: 220px;
+    }
+    .standings-table td {
+        text-align: center;
+        padding: 10px 10px;
+        border-bottom: 1px solid rgba(255,255,255,0.06);
+        vertical-align: middle;
+    }
+    .standings-table tr:hover td {
+        background: rgba(255,255,255,0.05);
+    }
+    .club-cell {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+    }
+    .pos-num {
+        width: 22px;
+        text-align: center;
+        color: #bdc1c6;
+        font-weight: 600;
+    }
+    .team-crest {
+        width: 24px;
+        height: 24px;
+        object-fit: contain;
+    }
+    .pts-cell {
+        font-weight: 800;
+        color: #ffffff;
+    }
+    .form-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+    }
+    .form-dot {
+        width: 20px;
+        height: 20px;
+        border-radius: 50%;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 11px;
+        font-weight: 800;
+        color: #ffffff;
+    }
+    .form-w { background: #1e8e3e; }
+    .form-d { background: #5f6368; }
+    .form-l { background: #d93025; }
+
+    /* Match Center Cards */
     .match-card {
         background: rgba(255, 255, 255, 0.06);
         border: 1px solid rgba(255, 255, 255, 0.12);
@@ -93,6 +172,8 @@ st.markdown("""
 LEAGUES = {
     "Premier League (ENG)": "eng.1",
     "EFL Championship (ENG)": "eng.2",
+    "EFL League One (ENG)": "eng.3",
+    "EFL League Two (ENG)": "eng.4",
     "FA Cup (ENG)": "eng.fa",
     "EFL Cup / Carabao Cup (ENG)": "eng.league_cup",
     "FA Community Shield (ENG)": "eng.charity",
@@ -157,7 +238,6 @@ def fetch_json(url):
 
 @st.cache_data(ttl=3600)
 def get_league_logo(league_code):
-    """Fetches the official league symbol/logo from ESPN's scoreboard endpoint."""
     try:
         data = fetch_json(f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/scoreboard")
         leagues = data.get("leagues", [])
@@ -170,7 +250,6 @@ def get_league_logo(league_code):
     return ""
 
 def format_match_datetime(iso_date_str, tz_name):
-    """Converts ESPN UTC ISO string into a readable local date & time."""
     if not iso_date_str:
         return "Date/Time TBD"
     try:
@@ -181,10 +260,6 @@ def format_match_datetime(iso_date_str, tz_name):
         return iso_date_str[:10]
 
 def get_event_status(ev):
-    """
-    Safely extracts (shortDetail, state) from either ev['status']
-    or ev['competitions'][0]['status'] so KeyError never happens.
-    """
     comp = (ev.get("competitions") or [{}])[0]
     status_obj = ev.get("status") or comp.get("status") or {}
     type_obj = status_obj.get("type") or {}
@@ -192,8 +267,22 @@ def get_event_status(ev):
     state = type_obj.get("state") or ""
     return short_detail, state
 
+def render_form_badges(form_str):
+    """Converts ESPN form string like 'WWDLW' into green/gray/red circles."""
+    if not form_str:
+        return "<span style='color:#9aa0a6;'>-</span>"
+    icons = []
+    for ch in form_str[-5:]:
+        c = ch.upper()
+        if c == "W":
+            icons.append('<span class="form-dot form-w" title="Win">✓</span>')
+        elif c == "D":
+            icons.append('<span class="form-dot form-d" title="Draw">−</span>')
+        elif c == "L":
+            icons.append('<span class="form-dot form-l" title="Loss">✕</span>')
+    return f'<div class="form-wrap">{"".join(icons)}</div>'
+
 def get_team_season_events(league_code, team_id):
-    """Fetches past and upcoming events for a team in the given competition."""
     current_year = datetime.now().year
     urls_to_try = [
         f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/teams/{team_id}/schedule",
@@ -222,7 +311,6 @@ def get_match_summary(league_code, event_id):
         return None
 
 def parse_player_rating(player, did_win=False, did_draw=False):
-    """Estimate a 1.0–10.0 match rating from ESPN's available boxscore stats."""
     rating = 6.5
     if did_win:
         rating += 0.3
@@ -263,7 +351,6 @@ def rating_badge_html(val):
     return f"<span class='{cls}'>{val:.1f}</span>"
 
 def render_match_center(league_code, event_id, home_name, away_name, home_score, away_score, status_text, kickoff_str="", venue=""):
-    """Reusable full Match Center showing Date/Time, Stats, Key Events, Starting XI, Subs & Ratings."""
     st.markdown('<div class="match-card">', unsafe_allow_html=True)
     if kickoff_str:
         st.markdown(f"<div class='datetime-line'>📅 {kickoff_str}</div>", unsafe_allow_html=True)
@@ -288,7 +375,6 @@ def render_match_center(league_code, event_id, home_name, away_name, home_score,
         st.warning("Detailed match report isn't available yet from ESPN for this match.")
         return
 
-    # 1. Team Boxscore Stats
     box_teams = summary.get("boxscore", {}).get("teams", [])
     if len(box_teams) == 2:
         st.markdown("#### 📈 Team Match Stats")
@@ -304,7 +390,6 @@ def render_match_center(league_code, event_id, home_name, away_name, home_score,
         if rows:
             st.dataframe(rows, use_container_width=True, hide_index=True)
 
-    # 2. Key Events Timeline (Goals, Cards, Subs)
     key_events = summary.get("keyEvents", [])
     if key_events:
         with st.expander("⏱️ Match Timeline (Goals, Cards & Subs)", expanded=True):
@@ -314,7 +399,6 @@ def render_match_center(league_code, event_id, home_name, away_name, home_score,
                 if text:
                     st.markdown(f"<div class='stat-box'><strong>{clock}</strong> — {text}</div>", unsafe_allow_html=True)
 
-    # 3. Starting XI, Substitutes & Player Ratings
     rosters = summary.get("rosters", [])
     if rosters:
         st.markdown("#### 👥 Starting XI, Substitutes & Player Ratings")
@@ -340,7 +424,6 @@ def render_match_center(league_code, event_id, home_name, away_name, home_score,
 
             with target_col:
                 st.markdown(f"##### {team_name}")
-
                 st.markdown("**Starting XI**")
                 for p in starters:
                     athlete = p.get("athlete", {}).get("displayName", "Unknown")
@@ -419,7 +502,7 @@ tab_standings_team, tab_matches, tab_game = st.tabs([
 ])
 
 # ==============================================================================
-# TAB 1: STANDINGS FIRST -> CLICK A TEAM -> PAST SEASON MATCHES -> MATCH CENTER
+# TAB 1: REAL-STYLE STANDINGS (LOGOS, GF, GA, GD, PTS, LAST 5) + TEAM MATCHES
 # ==============================================================================
 with tab_standings_team:
     st.subheader(f"🏆 {selected_league} Standings")
@@ -437,35 +520,96 @@ with tab_standings_team:
                 entries = group.get("standings", {}).get("entries", [])
                 rows = []
                 for entry in entries:
-                    t_name = entry["team"]["displayName"]
-                    t_id = entry["team"]["id"]
+                    team_obj = entry.get("team", {})
+                    t_name = team_obj.get("displayName", "Unknown")
+                    t_id = team_obj.get("id", "")
+                    logos = team_obj.get("logos", [])
+                    t_logo = logos[0].get("href", "") if logos else ""
                     team_map[t_name] = t_id
-                    stats = {st_item["name"]: st_item["displayValue"] for st_item in entry.get("stats", [])}
-                    stats_num = {st_item["name"]: st_item.get("value", 0) for st_item in entry.get("stats", [])}
+
+                    stats = {s["name"]: s.get("displayValue", "0") for s in entry.get("stats", [])}
+                    stats_num = {s["name"]: s.get("value", 0) for s in entry.get("stats", [])}
                     rank_val = stats_num.get("rank", 999)
                     pts_val = stats_num.get("points", 0)
                     gd_val = stats_num.get("pointDifferential", 0)
+
+                    # Extract form string (Last 5 matches) if available
+                    form_str = ""
+                    for s in entry.get("stats", []):
+                        if s.get("name") in ("form", "last5"):
+                            form_str = s.get("displayValue", "")
+                            break
+
                     rows.append({
                         "_sort_rank": rank_val,
                         "_sort_pts": pts_val,
                         "_sort_gd": gd_val,
-                        "Pos": int(rank_val) if rank_val != 999 else stats.get("rank", "-"),
-                        "Team": t_name,
-                        "GP": stats.get("gamesPlayed", "0"),
-                        "W": stats.get("wins", "0"),
-                        "D": stats.get("ties", "0"),
-                        "L": stats.get("losses", "0"),
-                        "GD": stats.get("pointDifferential", "0"),
-                        "Pts": stats.get("points", "0"),
+                        "pos": int(rank_val) if rank_val != 999 else stats.get("rank", "-"),
+                        "name": t_name,
+                        "logo": t_logo,
+                        "mp": stats.get("gamesPlayed", "0"),
+                        "w": stats.get("wins", "0"),
+                        "d": stats.get("ties", "0"),
+                        "l": stats.get("losses", "0"),
+                        "gf": stats.get("pointsFor", "0"),
+                        "ga": stats.get("pointsAgainst", "0"),
+                        "gd": stats.get("pointDifferential", "0"),
+                        "pts": stats.get("points", "0"),
+                        "form": form_str,
                     })
-                # Sort properly: by rank ascending (or points descending, GD descending)
+
                 rows.sort(key=lambda r: (r["_sort_rank"], -r["_sort_pts"], -r["_sort_gd"]))
-                display_rows = [
-                    {k: v for k, v in r.items() if not k.startswith("_sort_")}
-                    for r in rows
-                ]
-                if display_rows:
-                    st.dataframe(display_rows, use_container_width=True, hide_index=True)
+
+                # Build HTML table matching real standings look
+                html_rows = ""
+                for r in rows:
+                    img_tag = f'<img src="{r["logo"]}" class="team-crest" alt="{r["name"]}" />' if r["logo"] else ""
+                    form_html = render_form_badges(r["form"])
+                    html_rows += f"""
+                    <tr>
+                        <td class="col-club">
+                            <div class="club-cell">
+                                <span class="pos-num">{r["pos"]}</span>
+                                {img_tag}
+                                <span>{r["name"]}</span>
+                            </div>
+                        </td>
+                        <td>{r["mp"]}</td>
+                        <td>{r["w"]}</td>
+                        <td>{r["d"]}</td>
+                        <td>{r["l"]}</td>
+                        <td>{r["gf"]}</td>
+                        <td>{r["ga"]}</td>
+                        <td>{r["gd"]}</td>
+                        <td class="pts-cell">{r["pts"]}</td>
+                        <td>{form_html}</td>
+                    </tr>
+                    """
+
+                table_html = f"""
+                <div class="standings-wrap">
+                    <table class="standings-table">
+                        <thead>
+                            <tr>
+                                <th class="col-club">Club</th>
+                                <th>MP</th>
+                                <th>W</th>
+                                <th>D</th>
+                                <th>L</th>
+                                <th>GF</th>
+                                <th>GA</th>
+                                <th>GD</th>
+                                <th>Pts</th>
+                                <th>Last 5</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {html_rows}
+                        </tbody>
+                    </table>
+                </div>
+                """
+                st.markdown(table_html, unsafe_allow_html=True)
     except Exception:
         st.info("Standings aren't available for this competition right now.")
 
@@ -486,7 +630,7 @@ with tab_standings_team:
     st.subheader("🛡️ Select a Team to View Past Matches This Season & Match Center")
 
     if not team_map:
-        st.info("Pick a main league (like LaLiga, Premier League, Serie A, Bundesliga, or ISL) in the sidebar to browse teams.")
+        st.info("Pick a main league (like LaLiga, Premier League, EFL League One, Serie A, or ISL) in the sidebar to browse teams.")
     else:
         col_a, col_b = st.columns(2)
         with col_a:
