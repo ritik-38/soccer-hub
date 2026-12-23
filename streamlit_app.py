@@ -19,6 +19,17 @@ st.markdown("""
         border-radius: 14px;
         margin-bottom: 18px;
         border: 1px solid rgba(255,255,255,0.15);
+        display: flex;
+        align-items: center;
+        gap: 18px;
+    }
+    .hero-logo {
+        width: 64px;
+        height: 64px;
+        object-fit: contain;
+        background: rgba(255,255,255,0.92);
+        border-radius: 12px;
+        padding: 6px;
     }
     .hero-banner h1 { margin: 0; color: #ffffff; font-size: 2rem; }
     .hero-banner p { margin: 4px 0 0 0; color: #d9f9f4; font-size: 0.95rem; }
@@ -78,28 +89,63 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# --- LEAGUES & CUPS ---
+# --- WORLDWIDE LEAGUES & CUPS (ESPN SLUGS) ---
 LEAGUES = {
+    # England
     "Premier League (ENG)": "eng.1",
+    "EFL Championship (ENG)": "eng.2",
     "FA Cup (ENG)": "eng.fa",
     "EFL Cup / Carabao Cup (ENG)": "eng.league_cup",
+    "FA Community Shield (ENG)": "eng.charity",
+    # Spain
     "LaLiga (ESP)": "esp.1",
+    "LaLiga 2 (ESP)": "esp.2",
     "Copa del Rey (ESP)": "esp.copa_del_rey",
     "Supercopa de España (ESP)": "esp.super_cup",
+    # Italy
     "Serie A (ITA)": "ita.1",
+    "Serie B (ITA)": "ita.2",
     "Coppa Italia (ITA)": "ita.coppa_italia",
+    "Supercoppa Italiana (ITA)": "ita.super_cup",
+    # Germany
     "Bundesliga (GER)": "ger.1",
+    "2. Bundesliga (GER)": "ger.2",
     "DFB-Pokal (GER)": "ger.dfb_pokal",
+    "DFL-Supercup (GER)": "ger.super_cup",
+    # France
     "Ligue 1 (FRA)": "fra.1",
+    "Ligue 2 (FRA)": "fra.2",
     "Coupe de France (FRA)": "fra.coupe_de_france",
-    "Indian Super League (ISL)": "ind.1",
-    "Champions League (UEFA)": "uefa.champions",
-    "Europa League (UEFA)": "uefa.europa",
-    "Conference League (UEFA)": "uefa.europa.conf",
+    "Trophée des Champions (FRA)": "fra.super_cup",
+    # Other Top European Leagues
+    "Eredivisie (NED)": "ned.1",
+    "Primeira Liga (POR)": "por.1",
+    "Scottish Premiership (SCO)": "sco.1",
+    "Belgian Pro League (BEL)": "bel.1",
+    "Süper Lig (TUR)": "tur.1",
+    # UEFA Competitions
+    "UEFA Champions League": "uefa.champions",
+    "UEFA Europa League": "uefa.europa",
+    "UEFA Conference League": "uefa.europa.conf",
     "UEFA Super Cup": "uefa.super_cup",
     "UEFA Nations League": "uefa.nations",
+    # Americas
     "MLS (USA)": "usa.1",
-    "Saudi Pro League": "ksa.1",
+    "U.S. Open Cup (USA)": "usa.open",
+    "Liga MX (MEX)": "mex.1",
+    "Brasileirão Série A (BRA)": "bra.1",
+    "Argentine Primera División (ARG)": "arg.1",
+    "Copa Libertadores (CONMEBOL)": "conmebol.libertadores",
+    "Copa Sudamericana (CONMEBOL)": "conmebol.sudamericana",
+    # Asia & Middle East
+    "Indian Super League (ISL)": "ind.1",
+    "Saudi Pro League (KSA)": "ksa.1",
+    "J1 League (JPN)": "jpn.1",
+    "A-League Men (AUS)": "aus.1",
+    # International
+    "FIFA World Cup": "fifa.world",
+    "FIFA Club World Cup": "fifa.cwc",
+    "International Friendlies": "fifa.friendly",
 }
 
 TIMEZONES = {
@@ -119,6 +165,20 @@ def fetch_json(url):
     res.raise_for_status()
     return res.json()
 
+@st.cache_data(ttl=3600)
+def get_league_logo(league_code):
+    """Fetches the official league symbol/logo from ESPN's scoreboard endpoint."""
+    try:
+        data = fetch_json(f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/scoreboard")
+        leagues = data.get("leagues", [])
+        if leagues:
+            logos = leagues[0].get("logos", [])
+            if logos:
+                return logos[0].get("href", "")
+    except Exception:
+        pass
+    return ""
+
 def format_match_datetime(iso_date_str, tz_name):
     """Converts ESPN UTC ISO string into a readable local date & time."""
     if not iso_date_str:
@@ -129,6 +189,28 @@ def format_match_datetime(iso_date_str, tz_name):
         return dt_local.strftime("%a, %b %d, %Y • %I:%M %p %Z")
     except Exception:
         return iso_date_str[:10]
+
+def get_team_season_events(league_code, team_id):
+    """Fetches past and upcoming events for a team in the given competition."""
+    current_year = datetime.now().year
+    urls_to_try = [
+        f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/teams/{team_id}/schedule",
+        f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/teams/{team_id}/schedule?season={current_year}",
+        f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/teams/{team_id}/schedule?season={current_year - 1}",
+    ]
+    seen_ids = set()
+    all_events = []
+    for url in urls_to_try:
+        try:
+            data = fetch_json(url)
+            for ev in data.get("events", []):
+                ev_id = ev.get("id")
+                if ev_id and ev_id not in seen_ids:
+                    seen_ids.add(ev_id)
+                    all_events.append(ev)
+        except Exception:
+            continue
+    return all_events
 
 def get_match_summary(league_code, event_id):
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/summary?event={event_id}"
@@ -303,6 +385,11 @@ with st.sidebar:
     st.markdown("## ⚽ Controls")
     selected_league = st.selectbox("Primary League / Cup:", list(LEAGUES.keys()))
     league_code = LEAGUES[selected_league]
+    league_logo = get_league_logo(league_code)
+
+    if league_logo:
+        st.image(league_logo, width=80)
+
     selected_tz_label = st.selectbox("Match Timezone:", list(TIMEZONES.keys()))
     tz_name = TIMEZONES[selected_tz_label]
     st.divider()
@@ -311,88 +398,140 @@ with st.sidebar:
         st.rerun()
     st.caption("Powered by ESPN public endpoints.")
 
-# --- HERO HEADER ---
+# --- HERO HEADER WITH LEAGUE SYMBOL ---
+logo_html = f'<img src="{league_logo}" class="hero-logo" alt="{selected_league} logo" />' if league_logo else ""
 st.markdown(f"""
 <div class="hero-banner">
-    <h1>⚽ World Soccer Hub</h1>
-    <p>Viewing: <strong>{selected_league}</strong> • Times in <strong>{selected_tz_label}</strong></p>
+    {logo_html}
+    <div>
+        <h1>World Soccer Hub</h1>
+        <p>Viewing: <strong>{selected_league}</strong> • Times in <strong>{selected_tz_label}</strong></p>
+    </div>
 </div>
 """, unsafe_allow_html=True)
 
-tab_team_center, tab_matches, tab_standings, tab_game = st.tabs([
-    "🛡️ Team → Competition → Match Center",
-    "📺 Live / Recent Matches",
-    "🏆 Standings",
+tab_standings_team, tab_matches, tab_game = st.tabs([
+    "🏆 Standings & Team Matches",
+    "📺 Live / Recent Scoreboard",
     "🎮 Penalty Game"
 ])
 
 # ==============================================================================
-# TAB 1: TEAM -> CHOOSE COMPETITION -> PICK MATCH (PAST OR UPCOMING) -> XI & RATINGS
+# TAB 1: STANDINGS FIRST -> CLICK A TEAM -> PAST SEASON MATCHES -> MATCH CENTER
 # ==============================================================================
-with tab_team_center:
-    st.subheader("Pick a Team, Competition & Match (Past or Upcoming)")
-    teams_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/teams"
+with tab_standings_team:
+    st.subheader(f"🏆 {selected_league} Standings")
+
+    team_map = {}
+    standings_url = f"https://site.web.api.espn.com/apis/v2/sports/soccer/{league_code}/standings"
     try:
-        t_data = fetch_json(teams_url)
-        team_items = (
-            t_data.get("sports", [{}])[0]
-            .get("leagues", [{}])[0]
-            .get("teams", [])
-        )
-        if not team_items:
-            st.info("No team list found for this competition. Try selecting a main league in the sidebar (like Premier League, LaLiga, Serie A, Bundesliga, or ISL).")
+        s_data = fetch_json(standings_url)
+        children = s_data.get("children", [])
+        if not children:
+            st.info("Standings aren't available for this competition (knockout cups don't have a league table). Use the team selector below!")
         else:
-            team_map = {item["team"]["displayName"]: item["team"]["id"] for item in team_items}
-            col_a, col_b = st.columns(2)
-            with col_a:
-                chosen_team = st.selectbox("1️⃣ Choose a Team:", sorted(team_map.keys()))
-            with col_b:
-                chosen_comp_name = st.selectbox(
-                    "2️⃣ Choose Competition to Inspect:",
-                    list(LEAGUES.keys()),
-                    index=list(LEAGUES.keys()).index(selected_league),
-                )
-            team_id = team_map[chosen_team]
-            comp_code = LEAGUES[chosen_comp_name]
-
-            sched_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{comp_code}/teams/{team_id}/schedule"
-            sched_data = fetch_json(sched_url)
-            events = sched_data.get("events", [])
-
-            if not events:
-                st.info(f"No matches found for **{chosen_team}** in **{chosen_comp_name}**.")
-            else:
-                match_options = {}
-                for ev in reversed(events):
-                    ev_id = ev["id"]
-                    kickoff_str = format_match_datetime(ev.get("date", ""), tz_name)
-                    status_desc = ev["status"]["type"]["shortDetail"]
-                    comps = ev["competitions"][0]["competitors"]
-                    h = next((c for c in comps if c["homeAway"] == "home"), comps[0])
-                    a = next((c for c in comps if c["homeAway"] == "away"), comps[1])
-                    h_sc = h.get("score", {}).get("displayValue", "-") if isinstance(h.get("score"), dict) else h.get("score", "-")
-                    a_sc = a.get("score", {}).get("displayValue", "-") if isinstance(a.get("score"), dict) else a.get("score", "-")
-                    label = f"{kickoff_str} | {h['team']['displayName']} {h_sc}-{a_sc} {a['team']['displayName']} ({status_desc})"
-                    match_options[label] = (
-                        ev_id,
-                        h['team']['displayName'],
-                        a['team']['displayName'],
-                        h_sc,
-                        a_sc,
-                        status_desc,
-                        kickoff_str,
-                        ev["competitions"][0].get("venue", {}).get("fullName", "")
-                    )
-
-                selected_label = st.selectbox("3️⃣ Pick a Match to see Date/Time, Starting XI, Subs & Ratings:", list(match_options.keys()))
-                ev_id, hn, an, hs, as_, st_txt, ko_str, vn = match_options[selected_label]
-                st.divider()
-                render_match_center(comp_code, ev_id, hn, an, hs, as_, st_txt, ko_str, vn)
+            for group in children:
+                st.markdown(f"**{group.get('name', 'League Table')}**")
+                entries = group.get("standings", {}).get("entries", [])
+                rows = []
+                for entry in entries:
+                    t_name = entry["team"]["displayName"]
+                    t_id = entry["team"]["id"]
+                    team_map[t_name] = t_id
+                    stats = {st_item["name"]: st_item["displayValue"] for st_item in entry.get("stats", [])}
+                    rows.append({
+                        "Pos": stats.get("rank", "-"),
+                        "Team": t_name,
+                        "GP": stats.get("gamesPlayed", "0"),
+                        "W": stats.get("wins", "0"),
+                        "D": stats.get("ties", "0"),
+                        "L": stats.get("losses", "0"),
+                        "GD": stats.get("pointDifferential", "0"),
+                        "Pts": stats.get("points", "0"),
+                    })
+                if rows:
+                    st.dataframe(rows, use_container_width=True, hide_index=True)
     except Exception:
-        st.info("Could not load matches for that team/competition combo. Try another competition in step 2!")
+        st.info("Standings aren't available for this competition right now.")
+
+    if not team_map:
+        try:
+            teams_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/teams"
+            t_data = fetch_json(teams_url)
+            team_items = (
+                t_data.get("sports", [{}])[0]
+                .get("leagues", [{}])[0]
+                .get("teams", [])
+            )
+            team_map = {item["team"]["displayName"]: item["team"]["id"] for item in team_items}
+        except Exception:
+            pass
+
+    st.divider()
+    st.subheader("🛡️ Select a Team to View Past Matches This Season & Match Center")
+
+    if not team_map:
+        st.info("Pick a main league (like LaLiga, Premier League, Serie A, Bundesliga, or ISL) in the sidebar to browse teams.")
+    else:
+        col_a, col_b = st.columns(2)
+        with col_a:
+            chosen_team = st.selectbox("1️⃣ Choose a Team:", list(team_map.keys()))
+        with col_b:
+            chosen_comp_name = st.selectbox(
+                "2️⃣ Choose Competition to Inspect:",
+                list(LEAGUES.keys()),
+                index=list(LEAGUES.keys()).index(selected_league),
+            )
+        team_id = team_map[chosen_team]
+        comp_code = LEAGUES[chosen_comp_name]
+
+        # Show the selected competition's symbol right here too
+        comp_logo = get_league_logo(comp_code)
+        if comp_logo:
+            st.image(comp_logo, width=48)
+
+        events = get_team_season_events(comp_code, team_id)
+
+        if not events:
+            st.warning(f"No matches found for **{chosen_team}** in **{chosen_comp_name}** this season. Try picking their main league or another cup in step 2!")
+        else:
+            events_sorted = sorted(events, key=lambda e: e.get("date", ""), reverse=True)
+            match_options = {}
+            for ev in events_sorted:
+                ev_id = ev["id"]
+                kickoff_str = format_match_datetime(ev.get("date", ""), tz_name)
+                status_desc = ev["status"]["type"]["shortDetail"]
+                state = ev["status"]["type"].get("state", "")
+                tag = "✅ PAST" if state == "post" else ("🔴 LIVE" if state == "in" else "🕒 UPCOMING")
+
+                comps = ev["competitions"][0]["competitors"]
+                h = next((c for c in comps if c["homeAway"] == "home"), comps[0])
+                a = next((c for c in comps if c["homeAway"] == "away"), comps[1])
+                h_sc = h.get("score", {}).get("displayValue", "-") if isinstance(h.get("score"), dict) else h.get("score", "-")
+                a_sc = a.get("score", {}).get("displayValue", "-") if isinstance(a.get("score"), dict) else a.get("score", "-")
+
+                label = f"{tag} | {kickoff_str} | {h['team']['displayName']} {h_sc}-{a_sc} {a['team']['displayName']} ({status_desc})"
+                match_options[label] = (
+                    ev_id,
+                    h['team']['displayName'],
+                    a['team']['displayName'],
+                    h_sc,
+                    a_sc,
+                    status_desc,
+                    kickoff_str,
+                    ev["competitions"][0].get("venue", {}).get("fullName", "")
+                )
+
+            selected_label = st.selectbox(
+                f"3️⃣ Pick a Match ({len(match_options)} found this season):",
+                list(match_options.keys())
+            )
+            ev_id, hn, an, hs, as_, st_txt, ko_str, vn = match_options[selected_label]
+            st.divider()
+            render_match_center(comp_code, ev_id, hn, an, hs, as_, st_txt, ko_str, vn)
 
 # ==============================================================================
-# TAB 2: LIVE / RECENT MATCHES
+# TAB 2: LIVE / RECENT SCOREBOARD
 # ==============================================================================
 with tab_matches:
     scoreboard_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/scoreboard"
@@ -400,7 +539,7 @@ with tab_matches:
         data = fetch_json(scoreboard_url)
         events = data.get("events", [])
         if not events:
-            st.info(f"No matches scheduled right now for **{selected_league}**. Use the first tab to browse past & upcoming matches!")
+            st.info(f"No matches scheduled right now for **{selected_league}**. Use the **Standings & Team Matches** tab to see all past matches this season!")
         else:
             for event in events:
                 ev_id = event["id"]
@@ -422,40 +561,7 @@ with tab_matches:
         st.error(f"Could not load scores right now: {e}")
 
 # ==============================================================================
-# TAB 3: STANDINGS
-# ==============================================================================
-with tab_standings:
-    st.subheader(f"🏆 {selected_league} Standings")
-    standings_url = f"https://site.web.api.espn.com/apis/v2/sports/soccer/{league_code}/standings"
-    try:
-        s_data = fetch_json(standings_url)
-        children = s_data.get("children", [])
-        if not children:
-            st.info("Standings aren't available for this competition (knockout cups don't have a league table).")
-        else:
-            for group in children:
-                st.markdown(f"**{group.get('name', 'League Table')}**")
-                entries = group.get("standings", {}).get("entries", [])
-                rows = []
-                for entry in entries:
-                    stats = {st_item["name"]: st_item["displayValue"] for st_item in entry.get("stats", [])}
-                    rows.append({
-                        "Pos": stats.get("rank", "-"),
-                        "Team": entry["team"]["displayName"],
-                        "GP": stats.get("gamesPlayed", "0"),
-                        "W": stats.get("wins", "0"),
-                        "D": stats.get("ties", "0"),
-                        "L": stats.get("losses", "0"),
-                        "GD": stats.get("pointDifferential", "0"),
-                        "Pts": stats.get("points", "0"),
-                    })
-                if rows:
-                    st.dataframe(rows, use_container_width=True, hide_index=True)
-    except Exception:
-        st.info("Standings aren't available for this competition right now.")
-
-# ==============================================================================
-# TAB 4: PLAYABLE PENALTY SHOOTOUT GAME
+# TAB 3: PLAYABLE PENALTY SHOOTOUT GAME
 # ==============================================================================
 with tab_game:
     st.subheader("🎮 Penalty Shootout")
