@@ -3,7 +3,7 @@ from urllib.parse import quote_plus
 import streamlit as st
 import streamlit.components.v1 as components
 import requests
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 st.set_page_config(page_title="World Soccer Hub", page_icon="⚽", layout="wide")
@@ -38,6 +38,7 @@ st.markdown("""<style>
 .rating-high { background: #00b09b; color: #0b132b; font-weight: 800; padding: 2px 8px; border-radius: 6px; font-size: 0.85rem; }
 .rating-mid { background: #f59e0b; color: #0b132b; font-weight: 800; padding: 2px 8px; border-radius: 6px; font-size: 0.85rem; }
 .rating-low { background: #ef4444; color: #ffffff; font-weight: 800; padding: 2px 8px; border-radius: 6px; font-size: 0.85rem; }
+.leader-card { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; padding: 10px 14px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
 </style>""", unsafe_allow_html=True)
 
 # --- LEAGUES GROUPED BY COUNTRY / REGION ---
@@ -115,7 +116,15 @@ LEAGUES_BY_COUNTRY = {
     },
 }
 
-# Flat lookup for the Competition selector in Match Center
+MAJOR_LEAGUES_STATS = {
+    "Premier League": "eng.1",
+    "LaLiga": "esp.1",
+    "Serie A": "ita.1",
+    "Bundesliga": "ger.1",
+    "Ligue 1": "fra.1",
+    "UEFA Champions League": "uefa.champions",
+}
+
 ALL_LEAGUES = {}
 for country, comps in LEAGUES_BY_COUNTRY.items():
     for name, code in comps.items():
@@ -130,6 +139,12 @@ TIMEZONES = {
     "India Time (IST)": "Asia/Kolkata",
     "UTC": "UTC",
 }
+
+# --- SESSION STATE DEFAULTS ---
+if "selected_country" not in st.session_state:
+    st.session_state["selected_country"] = "England"
+if "selected_league" not in st.session_state:
+    st.session_state["selected_league"] = "Premier League"
 
 # --- CACHED API HELPERS ---
 @st.cache_data(ttl=120)
@@ -150,6 +165,71 @@ def get_league_logo(league_code):
     except Exception:
         pass
     return ""
+
+@st.cache_data(ttl=600)
+def get_league_leaders(league_code):
+    """Fetches Top Scorers and Top Assists from ESPN league statistics endpoint."""
+    goals_list, assists_list = [], []
+    url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/statistics"
+    try:
+        data = fetch_json(url)
+        stats_groups = data.get("stats", [])
+        for g in stats_groups:
+            name = (g.get("name") or "").lower()
+            leaders = g.get("leaders", [])
+            if "goal" in name and "assist" not in name and not goals_list:
+                for l in leaders[:5]:
+                    ath = l.get("athlete", {})
+                    team = ath.get("team", {})
+                    goals_list.append({
+                        "player": ath.get("displayName", "Unknown"),
+                        "team": team.get("displayName", ""),
+                        "value": l.get("displayValue", str(l.get("value", 0))),
+                    })
+            elif "assist" in name and not assists_list:
+                for l in leaders[:5]:
+                    ath = l.get("athlete", {})
+                    team = ath.get("team", {})
+                    assists_list.append({
+                        "player": ath.get("displayName", "Unknown"),
+                        "team": team.get("displayName", ""),
+                        "value": l.get("displayValue", str(l.get("value", 0))),
+                    })
+    except Exception:
+        pass
+    return goals_list, assists_list
+
+@st.cache_data(ttl=120)
+def get_recent_matches(league_code, limit=10):
+    """Gets up to 10 most recent completed/live matches over the past 21 days."""
+    end_dt = datetime.now()
+    start_dt = end_dt - timedelta(days=21)
+    date_range = f"{start_dt.strftime('%Y%m%d')}-{end_dt.strftime('%Y%m%d')}"
+    urls = [
+        f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/scoreboard?dates={date_range}",
+        f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/scoreboard",
+    ]
+    seen, events = set(), []
+    for url in urls:
+        try:
+            data = fetch_json(url)
+            for ev in data.get("events", []):
+                eid = ev.get("id")
+                if eid and eid not in seen:
+                    seen.add(eid)
+                    events.append(ev)
+        except Exception:
+            continue
+    # Sort newest first
+    events.sort(key=lambda e: e.get("date", ""), reverse=True)
+    # Prefer completed or in-progress matches
+    finished_or_live = []
+    for ev in events:
+        _, state = get_event_status(ev)
+        if state in ("post", "in"):
+            finished_or_live.append(ev)
+    chosen = finished_or_live if finished_or_live else events
+    return chosen[:limit]
 
 def format_match_datetime(iso_date_str, tz_name):
     if not iso_date_str:
@@ -315,103 +395,45 @@ def render_knockout_bracket(league_code, league_name, tz_name, team_map):
     <head>
     <style>
       body {{
-        margin: 0;
-        padding: 12px;
-        background: #0f172a;
-        color: #f0f4f8;
+        margin: 0; padding: 12px; background: #0f172a; color: #f0f4f8;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         overflow-x: auto;
       }}
       #bracket-stage {{
-        position: relative;
-        display: flex;
-        align-items: stretch;
-        gap: 48px;
-        min-height: 240px;
-        padding: 8px 12px;
+        position: relative; display: flex; align-items: stretch; gap: 48px;
+        min-height: 240px; padding: 8px 12px;
       }}
       #connector-svg {{
-        position: absolute;
-        top: 0;
-        left: 0;
-        width: 100%;
-        height: 100%;
-        pointer-events: none;
-        z-index: 0;
+        position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+        pointer-events: none; z-index: 0;
       }}
-      .round-col {{
-        position: relative;
-        z-index: 1;
-        min-width: 225px;
-        display: flex;
-        flex-direction: column;
-      }}
+      .round-col {{ position: relative; z-index: 1; min-width: 225px; display: flex; flex-direction: column; }}
       .round-title {{
-        text-align: center;
-        color: #38bdf8;
-        font-weight: 800;
-        font-size: 12px;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
-        padding-bottom: 8px;
-        margin-bottom: 12px;
-        border-bottom: 2px solid rgba(56, 189, 248, 0.35);
+        text-align: center; color: #38bdf8; font-weight: 800; font-size: 12px;
+        text-transform: uppercase; letter-spacing: 0.08em; padding-bottom: 8px;
+        margin-bottom: 12px; border-bottom: 2px solid rgba(56, 189, 248, 0.35);
       }}
-      .round-matches {{
-        flex: 1;
-        display: flex;
-        flex-direction: column;
-        justify-content: space-around;
-        gap: 18px;
-      }}
+      .round-matches {{ flex: 1; display: flex; flex-direction: column; justify-content: space-around; gap: 18px; }}
       .match-box {{
-        background: #1e293b;
-        border: 1px solid rgba(255, 255, 255, 0.16);
-        border-radius: 10px;
-        overflow: hidden;
-        box-shadow: 0 4px 12px rgba(0,0,0,0.35);
+        background: #1e293b; border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 10px; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.35);
       }}
       .match-meta {{
-        background: rgba(255,255,255,0.06);
-        color: #94a3b8;
-        font-size: 11px;
-        padding: 4px 10px;
-        display: flex;
-        justify-content: space-between;
+        background: rgba(255,255,255,0.06); color: #94a3b8; font-size: 11px;
+        padding: 4px 10px; display: flex; justify-content: space-between;
       }}
       .team-row {{
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 7px 10px;
-        border-top: 1px solid rgba(255,255,255,0.07);
-        font-size: 13px;
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 7px 10px; border-top: 1px solid rgba(255,255,255,0.07); font-size: 13px;
       }}
-      .team-left {{
-        display: flex;
-        align-items: center;
-        gap: 8px;
-      }}
-      .crest {{
-        width: 20px;
-        height: 20px;
-        object-fit: contain;
-      }}
-      .winner {{
-        color: #4ade80;
-        font-weight: 800;
-      }}
-      .score {{
-        font-weight: 800;
-        min-width: 18px;
-        text-align: right;
-      }}
+      .team-left {{ display: flex; align-items: center; gap: 8px; }}
+      .crest {{ width: 20px; height: 20px; object-fit: contain; }}
+      .winner {{ color: #4ade80; font-weight: 800; }}
+      .score {{ font-weight: 800; min-width: 18px; text-align: right; }}
     </style>
     </head>
     <body>
-      <div id="bracket-stage">
-        <svg id="connector-svg"></svg>
-      </div>
+      <div id="bracket-stage"><svg id="connector-svg"></svg></div>
       <script>
         const rounds = {data_json};
         const stage = document.getElementById('bracket-stage');
@@ -421,7 +443,6 @@ def render_knockout_bracket(league_code, league_name, tz_name, team_map):
         rounds.forEach((round) => {{
           const col = document.createElement('div');
           col.className = 'round-col';
-
           const title = document.createElement('div');
           title.className = 'round-title';
           title.textContent = round.name;
@@ -461,25 +482,20 @@ def render_knockout_bracket(league_code, league_name, tz_name, team_map):
           svg.setAttribute('width', stage.scrollWidth);
           svg.setAttribute('height', stage.scrollHeight);
           svg.innerHTML = '';
-
           for (let r = 0; r < colNodes.length - 1; r++) {{
             const curr = colNodes[r];
             const next = colNodes[r + 1];
-
             curr.forEach((box, idx) => {{
               const targetIdx = Math.min(Math.floor(idx / 2), next.length - 1);
               const target = next[targetIdx];
               if (!target) return;
-
               const a = box.getBoundingClientRect();
               const b = target.getBoundingClientRect();
-
               const x1 = a.right - stageRect.left;
               const y1 = a.top + a.height / 2 - stageRect.top;
               const x2 = b.left - stageRect.left;
               const y2 = b.top + b.height / 2 - stageRect.top;
               const midX = x1 + (x2 - x1) / 2;
-
               const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
               path.setAttribute('d', `M ${{x1}} ${{y1}} H ${{midX}} V ${{y2}} H ${{x2}}`);
               path.setAttribute('fill', 'none');
@@ -490,7 +506,6 @@ def render_knockout_bracket(league_code, league_name, tz_name, team_map):
             }});
           }}
         }}
-
         setTimeout(drawLines, 80);
         window.addEventListener('resize', drawLines);
       </script>
@@ -567,7 +582,7 @@ def render_match_center(league_code, event_id, home_name, away_name, home_score,
 
     # 0. Match Highlights (ESPN Video Clips + YouTube Fallback)
     videos = summary.get("videos", [])
-    with st.expander("🎬 Match Highlights", expanded=True):
+    with st.expander("🎬 Match Highlights & Replay", expanded=True):
         if videos:
             vid_cols = st.columns(min(len(videos), 3))
             for idx, v in enumerate(videos[:6]):
@@ -597,13 +612,13 @@ def render_match_center(league_code, event_id, home_name, away_name, home_score,
             st.caption("No direct ESPN video clip is available for this match yet.")
 
         search_date = kickoff_str.split("•")[0].strip() if kickoff_str else ""
-        yt_query = quote_plus(f"{home_name} vs {away_name} {search_date} highlights")
-        yt_url = f"https://www.youtube.com/results?search_query={yt_query}"
-        st.link_button(
-            f"🔎 Search Highlights on YouTube: {home_name} vs {away_name}",
-            yt_url,
-            use_container_width=True,
-        )
+        b1, b2 = st.columns(2)
+        with b1:
+            yt_hl = f"https://www.youtube.com/results?search_query={quote_plus(f'{home_name} vs {away_name} {search_date} full highlights')}"
+            st.link_button("🎬 Full Highlights (YouTube)", yt_hl, use_container_width=True)
+        with b2:
+            yt_rp = f"https://www.youtube.com/results?search_query={quote_plus(f'{home_name} vs {away_name} {search_date} full match replay')}"
+            st.link_button("📺 Full Match Replay (YouTube)", yt_rp, use_container_width=True)
 
     # 1. Team Boxscore Stats
     box_teams = summary.get("boxscore", {}).get("teams", [])
@@ -677,7 +692,7 @@ def render_match_center(league_code, event_id, home_name, away_name, home_score,
                         pos = p.get("position", {}).get("abbreviation", "")
                         subbed_in = p.get("subbedIn", False)
                         if subbed_in:
-                            rating, sm = parse_player_rating(p, did_win, did_draw)
+                            rating, _ = parse_player_rating(p, did_win, did_draw)
                             st.markdown(f"{rating_badge_html(rating)} #{jersey} {athlete} ({pos}) 🔺 (Played)", unsafe_allow_html=True)
                         else:
                             st.caption(f"— #{jersey} {athlete} ({pos}) (Unused)")
@@ -685,11 +700,19 @@ def render_match_center(league_code, event_id, home_name, away_name, home_score,
         st.info("Lineups & player stats aren't published yet for this match.")
 
 # --- SIDEBAR CONTROLS: COUNTRY -> LEAGUE ---
+countries_list = list(LEAGUES_BY_COUNTRY.keys())
 with st.sidebar:
     st.markdown("## ⚽ Controls")
-    selected_country = st.selectbox("1️⃣ Choose Country / Region:", list(LEAGUES_BY_COUNTRY.keys()))
+    c_idx = countries_list.index(st.session_state["selected_country"]) if st.session_state["selected_country"] in countries_list else 0
+    selected_country = st.selectbox("1️⃣ Choose Country / Region:", countries_list, index=c_idx)
+    st.session_state["selected_country"] = selected_country
+
     country_leagues = LEAGUES_BY_COUNTRY[selected_country]
-    selected_league = st.selectbox("2️⃣ Choose League / Cup:", list(country_leagues.keys()))
+    leagues_list = list(country_leagues.keys())
+    l_idx = leagues_list.index(st.session_state["selected_league"]) if st.session_state["selected_league"] in leagues_list else 0
+    selected_league = st.selectbox("2️⃣ Choose League / Cup:", leagues_list, index=l_idx)
+    st.session_state["selected_league"] = selected_league
+
     league_code = country_leagues[selected_league]
     league_logo = get_league_logo(league_code)
 
@@ -708,11 +731,59 @@ with st.sidebar:
 logo_html = f'<img src="{league_logo}" class="hero-logo" alt="{selected_league} logo" />' if league_logo else ""
 st.markdown(f'<div class="hero-banner">{logo_html}<div><h1>World Soccer Hub</h1><p>Viewing: <strong>{selected_league} ({selected_country})</strong> • Times in <strong>{selected_tz_label}</strong></p></div></div>', unsafe_allow_html=True)
 
-tab_standings_team, tab_matches, tab_game = st.tabs([
+tab_home, tab_standings_team, tab_recent, tab_matches, tab_game = st.tabs([
+    "🏠 Home Page",
     "🏆 Standings / Bracket & Team Matches",
+    "🎬 10 Most Recent Matches",
     "📺 Live / Recent Scoreboard",
-    "🎮 Penalty Game"
+    "🎮 Penalty Game",
 ])
+
+# ==============================================================================
+# TAB 0: HOME PAGE (QUICK-SELECT COUNTRIES/CUPS + TOP PERFORMERS)
+# ==============================================================================
+with tab_home:
+    st.subheader("🚀 Quick-Select Country & Competition")
+    st.caption("Click any league or cup button below to load it across all tabs.")
+    for country, comps in LEAGUES_BY_COUNTRY.items():
+        with st.expander(f"**{country}** ({len(comps)} competitions)", expanded=(country == selected_country)):
+            cols = st.columns(min(4, len(comps)))
+            for i, (comp_name, _) in enumerate(comps.items()):
+                with cols[i % len(cols)]:
+                    if st.button(comp_name, key=f"qs_{country}_{comp_name}", use_container_width=True):
+                        st.session_state["selected_country"] = country
+                        st.session_state["selected_league"] = comp_name
+                        st.rerun()
+
+    st.divider()
+    st.subheader("🔥 Top Performers (Goals & Assists) — Major Leagues")
+    leader_league_name = st.selectbox("Select Major League:", list(MAJOR_LEAGUES_STATS.keys()), key="home_leader_league")
+    leader_code = MAJOR_LEAGUES_STATS[leader_league_name]
+    goals_leaders, assists_leaders = get_league_leaders(leader_code)
+
+    g_col, a_col = st.columns(2)
+    with g_col:
+        st.markdown("#### ⚽ Top Scorers")
+        if goals_leaders:
+            for idx, item in enumerate(goals_leaders, 1):
+                st.markdown(
+                    f"<div class='leader-card'><span><strong>{idx}. {item['player']}</strong> <small style='color:#9aa0a6;'>({item['team']})</small></span>"
+                    f"<span class='rating-high'>{item['value']} G</span></div>",
+                    unsafe_allow_html=True,
+                )
+        else:
+            st.info(f"Goal leader data isn't currently published for {leader_league_name}.")
+    with a_col:
+        st.markdown("#### 🅰️ Top Assists")
+        if assists_leaders:
+            for idx, item in enumerate(assists_leaders, 1):
+                st.markdown(
+                    f"<div class='leader-card'><span><strong>{idx}. {item['player']}</strong> <small style='color:#9aa0a6;'>({item['team']})</small></span>"
+                    f"<span class='rating-mid'>{item['value']} A</span></div>",
+                    unsafe_allow_html=True,
+                )
+        else:
+            st.info(f"Assist leader data isn't currently published for {leader_league_name}.")
 
 # ==============================================================================
 # TAB 1: REAL-STYLE STANDINGS OR AUTOMATIC SVG KNOCKOUT BRACKET + TEAM MATCHES
@@ -772,187 +843,225 @@ with tab_standings_team:
 
                 rows.sort(key=lambda r: (r["_sort_rank"], -r["_sort_pts"], -r["_sort_gd"]))
 
-                html_rows = ""
+                table_rows_html = []
                 for r in rows:
-                    img_tag = f'<img src="{r["logo"]}" class="team-crest" alt="{r["name"]}" />' if r["logo"] else ""
+                    crest = f'<img src="{r["logo"]}" class="team-crest" />' if r["logo"] else ""
                     form_html = render_form_badges(r["form"])
-                    html_rows += f'<tr><td class="col-club"><div class="club-cell"><span class="pos-num">{r["pos"]}</span>{img_tag}<span>{r["name"]}</span></div></td><td>{r["mp"]}</td><td>{r["w"]}</td><td>{r["d"]}</td><td>{r["l"]}</td><td>{r["gf"]}</td><td>{r["ga"]}</td><td>{r["gd"]}</td><td class="pts-cell">{r["pts"]}</td><td>{form_html}</td></tr>'
+                    table_rows_html.append(
+                        f"<tr>"
+                        f"<td class='col-club'><div class='club-cell'><span class='pos-num'>{r['pos']}</span>{crest}<span>{r['name']}</span></div></td>"
+                        f"<td>{r['mp']}</td><td>{r['w']}</td><td>{r['d']}</td><td>{r['l']}</td>"
+                        f"<td>{r['gf']}</td><td>{r['ga']}</td><td>{r['gd']}</td>"
+                        f"<td class='pts-cell'>{r['pts']}</td>"
+                        f"<td>{form_html}</td>"
+                        f"</tr>"
+                    )
 
-                table_html = f'<div class="standings-wrap"><table class="standings-table"><thead><tr><th class="col-club">Club</th><th>MP</th><th>W</th><th>D</th><th>L</th><th>GF</th><th>GA</th><th>GD</th><th>Pts</th><th>Last 5</th></tr></thead><tbody>{html_rows}</tbody></table></div>'
+                table_html = (
+                    "<div class='standings-wrap'><table class='standings-table'>"
+                    "<thead><tr>"
+                    "<th class='col-club'>Club</th><th>MP</th><th>W</th><th>D</th><th>L</th>"
+                    "<th>GF</th><th>GA</th><th>GD</th><th>Pts</th><th>Last 5</th>"
+                    "</tr></thead>"
+                    f"<tbody>{''.join(table_rows_html)}</tbody>"
+                    "</table></div>"
+                )
                 st.markdown(table_html, unsafe_allow_html=True)
     except Exception:
         render_knockout_bracket(league_code, selected_league, tz_name, team_map)
 
-    if not team_map:
-        try:
-            teams_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/teams"
-            t_data = fetch_json(teams_url)
-            team_items = (
-                t_data.get("sports", [{}])[0]
-                .get("leagues", [{}])[0]
-                .get("teams", [])
-            )
-            team_map = {item["team"]["displayName"]: item["team"]["id"] for item in team_items}
-        except Exception:
-            pass
-
+    # --- TEAM SEASON MATCHES & MATCH CENTER ---
     st.divider()
-    st.subheader("🛡️ Select a Team to View Past Matches This Season & Match Center")
-
-    if not team_map:
-        st.info("No teams available to select for this competition right now.")
-    else:
-        col_a, col_b = st.columns(2)
-        with col_a:
-            chosen_team = st.selectbox("1️⃣ Choose a Team:", list(team_map.keys()))
-        with col_b:
-            current_comp_label = f"{selected_league} ({selected_country})"
-            default_idx = list(ALL_LEAGUES.keys()).index(current_comp_label) if current_comp_label in ALL_LEAGUES else 0
-            chosen_comp_name = st.selectbox("2️⃣ Choose Competition to Inspect:", list(ALL_LEAGUES.keys()), index=default_idx)
-        team_id = team_map[chosen_team]
-        comp_code = ALL_LEAGUES[chosen_comp_name]
-
-        comp_logo = get_league_logo(comp_code)
-        if comp_logo:
-            st.image(comp_logo, width=48)
-
-        events = get_team_season_events(comp_code, team_id)
-
-        if not events:
-            st.warning(f"No matches found for **{chosen_team}** in **{chosen_comp_name}** this season. Try picking their main league or another cup in step 2!")
-        else:
-            events_sorted = sorted(events, key=lambda e: e.get("date", ""), reverse=True)
-            match_options = {}
-            for ev in events_sorted:
-                ev_id = ev.get("id", "")
-                kickoff_str = format_match_datetime(ev.get("date", ""), tz_name)
-                status_desc, state = get_event_status(ev)
-                tag = "✅ PAST" if state == "post" else ("🔴 LIVE" if state == "in" else "🕒 UPCOMING")
-
-                comps = (ev.get("competitions") or [{}])[0].get("competitors", [])
+    st.subheader("🛡️ Team Season Matches & Match Center")
+    if team_map:
+        selected_team_name = st.selectbox("Select a team:", sorted(team_map.keys()), key="team_picker")
+        selected_team_id = team_map[selected_team_name]
+        t_events = get_team_season_events(league_code, selected_team_id)
+        if t_events:
+            t_events.sort(key=lambda e: e.get("date", ""), reverse=True)
+            match_labels = []
+            match_lookup = {}
+            for ev in t_events:
+                comp = (ev.get("competitions") or [{}])[0]
+                comps = comp.get("competitors", [])
                 if len(comps) < 2:
                     continue
                 h = next((c for c in comps if c.get("homeAway") == "home"), comps[0])
                 a = next((c for c in comps if c.get("homeAway") == "away"), comps[1])
-                h_sc = h.get("score", {}).get("displayValue", "-") if isinstance(h.get("score"), dict) else h.get("score", "-")
-                a_sc = a.get("score", {}).get("displayValue", "-") if isinstance(a.get("score"), dict) else a.get("score", "-")
-
                 h_name = h.get("team", {}).get("displayName", "Home")
                 a_name = a.get("team", {}).get("displayName", "Away")
-                venue_name = (ev.get("competitions") or [{}])[0].get("venue", {}).get("fullName", "")
+                h_score = h.get("score", {}).get("displayValue", "-") if isinstance(h.get("score"), dict) else h.get("score", "-")
+                a_score = a.get("score", {}).get("displayValue", "-") if isinstance(a.get("score"), dict) else a.get("score", "-")
+                st_txt, _ = get_event_status(ev)
+                ko_str = format_match_datetime(ev.get("date", ""), tz_name)
+                label = f"{ko_str.split('•')[0].strip()} | {h_name} {h_score}-{a_score} {a_name} ({st_txt})"
+                if label not in match_lookup:
+                    match_labels.append(label)
+                    match_lookup[label] = (ev, h_name, a_name, h_score, a_score, st_txt, ko_str, comp.get("venue", {}).get("fullName", ""))
 
-                label = f"{tag} | {kickoff_str} | {h_name} {h_sc}-{a_sc} {a_name} ({status_desc})"
-                match_options[label] = (ev_id, h_name, a_name, h_sc, a_sc, status_desc, kickoff_str, venue_name)
-
-            if match_options:
-                selected_label = st.selectbox(f"3️⃣ Pick a Match ({len(match_options)} found this season):", list(match_options.keys()))
-                ev_id, hn, an, hs, as_, st_txt, ko_str, vn = match_options[selected_label]
-                st.divider()
-                render_match_center(comp_code, ev_id, hn, an, hs, as_, st_txt, ko_str, vn)
+            if match_labels:
+                picked = st.selectbox("Choose a match to inspect:", match_labels, key="team_match_picker")
+                ev, h_name, a_name, h_score, a_score, st_txt, ko_str, venue = match_lookup[picked]
+                render_match_center(league_code, ev.get("id"), h_name, a_name, h_score, a_score, st_txt, ko_str, venue)
+        else:
+            st.info(f"No season matches found for {selected_team_name}.")
+    else:
+        st.info("No teams available to inspect for this competition yet.")
 
 # ==============================================================================
-# TAB 2: LIVE / RECENT SCOREBOARD
+# TAB 2: 10 MOST RECENT MATCHES (HIGHLIGHTS + FULL MATCH REPLAY SIDE-BY-SIDE)
+# ==============================================================================
+with tab_recent:
+    st.subheader(f"🎬 10 Most Recent Matches — {selected_league}")
+    recent_events = get_recent_matches(league_code, limit=10)
+    if not recent_events:
+        st.info(f"No recent matches found for **{selected_league}**.")
+    else:
+        for idx, ev in enumerate(recent_events, 1):
+            comp = (ev.get("competitions") or [{}])[0]
+            comps = comp.get("competitors", [])
+            if len(comps) < 2:
+                continue
+            h = next((c for c in comps if c.get("homeAway") == "home"), comps[0])
+            a = next((c for c in comps if c.get("homeAway") == "away"), comps[1])
+            h_name = h.get("team", {}).get("displayName", "Home")
+            a_name = a.get("team", {}).get("displayName", "Away")
+            h_score = h.get("score", "-")
+            a_score = a.get("score", "-")
+            st_txt, _ = get_event_status(ev)
+            ko_str = format_match_datetime(ev.get("date", ""), tz_name)
+            date_only = ko_str.split("•")[0].strip()
+
+            st.markdown(
+                f"<div class='match-card'>"
+                f"<div class='datetime-line'>#{idx} • {ko_str} • {st_txt}</div>"
+                f"<h4 style='text-align:center; margin:4px 0;'>{h_name} &nbsp; {h_score} - {a_score} &nbsp; {a_name}</h4>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+            hl_col, rp_col = st.columns(2)
+            with hl_col:
+                yt_hl = f"https://www.youtube.com/results?search_query={quote_plus(f'{h_name} vs {a_name} {date_only} full highlights')}"
+                st.link_button("🎬 Full Highlights", yt_hl, use_container_width=True)
+            with rp_col:
+                yt_rp = f"https://www.youtube.com/results?search_query={quote_plus(f'{h_name} vs {a_name} {date_only} full match replay')}"
+                st.link_button("📺 Full Match Replay", yt_rp, use_container_width=True)
+
+# ==============================================================================
+# TAB 3: LIVE / RECENT SCOREBOARD
 # ==============================================================================
 with tab_matches:
-    scoreboard_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/scoreboard"
+    st.subheader(f"📺 Live / Recent Scoreboard — {selected_league}")
+    sb_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/scoreboard"
     try:
-        data = fetch_json(scoreboard_url)
-        events = data.get("events", [])
-        if not events:
-            st.info(f"No matches scheduled right now for **{selected_league}**. Use the **Standings / Bracket & Team Matches** tab to see all past matches this season!")
+        sb_data = fetch_json(sb_url)
+        sb_events = sb_data.get("events", [])
+        if not sb_events:
+            st.info(f"No matches scheduled or live right now for **{selected_league}**.")
         else:
-            for event in events:
-                ev_id = event.get("id", "")
-                kickoff_str = format_match_datetime(event.get("date", ""), tz_name)
-                comp = (event.get("competitions") or [{}])[0]
-                status, _ = get_event_status(event)
-                venue = comp.get("venue", {}).get("fullName", "")
-                teams = comp.get("competitors", [])
-                if len(teams) < 2:
+            for ev in sb_events:
+                comp = (ev.get("competitions") or [{}])[0]
+                comps = comp.get("competitors", [])
+                if len(comps) < 2:
                     continue
-                home = next((t for t in teams if t.get("homeAway") == "home"), teams[0])
-                away = next((t for t in teams if t.get("homeAway") == "away"), teams[1])
-                h_name = home.get("team", {}).get("displayName", "Home")
-                a_name = away.get("team", {}).get("displayName", "Away")
-                h_score = home.get("score", "0")
-                a_score = away.get("score", "0")
+                h = next((c for c in comps if c.get("homeAway") == "home"), comps[0])
+                a = next((c for c in comps if c.get("homeAway") == "away"), comps[1])
+                h_name = h.get("team", {}).get("displayName", "Home")
+                a_name = a.get("team", {}).get("displayName", "Away")
+                h_score = h.get("score", "-")
+                a_score = a.get("score", "-")
+                st_txt, _ = get_event_status(ev)
+                ko_str = format_match_datetime(ev.get("date", ""), tz_name)
+                venue = comp.get("venue", {}).get("fullName", "")
 
-                with st.expander(f"📅 {kickoff_str}  |  {h_name} {h_score} - {a_score} {a_name}  ({status})"):
-                    render_match_center(league_code, ev_id, h_name, a_name, h_score, a_score, status, kickoff_str, venue)
+                with st.expander(f"{h_name} {h_score} - {a_score} {a_name}  ({st_txt})"):
+                    render_match_center(league_code, ev.get("id"), h_name, a_name, h_score, a_score, st_txt, ko_str, venue)
     except Exception as e:
-        st.error(f"Could not load scores right now: {e}")
+        st.error(f"Could not load scoreboard: {e}")
 
 # ==============================================================================
-# TAB 3: PLAYABLE PENALTY SHOOTOUT GAME
+# TAB 4: INTERACTIVE PENALTY SHOOTOUT GAME
 # ==============================================================================
 with tab_game:
-    st.subheader("🎮 Penalty Shootout")
-    st.write("Click where you want to shoot on the goal! Can you beat the keeper?")
-
-    game_html = """
-    <div style="text-align:center; font-family: sans-serif; color: white;">
-      <canvas id="pitch" width="600" height="360" style="background:#1b5e20; border:4px solid white; border-radius:10px; cursor:crosshair;"></canvas>
-      <div style="margin-top:10px; font-size:20px; color:#f0f4f8;">
-        Goals: <span id="goals">0</span> | Saves: <span id="saves">0</span>
-        <button onclick="resetBall()" style="margin-left:15px; padding:6px 14px; font-size:14px; cursor:pointer; border-radius:6px; border:none; background:#00b09b; color:#0b132b; font-weight:bold;">Next Shot</button>
+    st.subheader("🎮 Penalty Shootout Game")
+    st.caption("Pick a corner to shoot past the goalkeeper. Best of 5 kicks!")
+    penalty_html = """
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <style>
+        body { background: #0b132b; color: #f0f4f8; font-family: sans-serif; text-align: center; margin: 0; padding: 14px; }
+        .scorebar { display: flex; justify-content: center; gap: 28px; font-size: 1.2rem; font-weight: 800; margin-bottom: 12px; }
+        .pitch {
+          position: relative; width: 420px; height: 190px; margin: 0 auto 14px;
+          background: linear-gradient(180deg, #1e8e3e 0%, #146c2e 100%);
+          border: 4px solid #ffffff; border-radius: 10px; overflow: hidden;
+        }
+        .goal {
+          position: absolute; top: 14px; left: 50%; transform: translateX(-50%);
+          width: 300px; height: 105px; border: 4px solid #fff; background: rgba(255,255,255,0.08);
+          display: grid; grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(2, 1fr);
+        }
+        .zone {
+          border: 1px dashed rgba(255,255,255,0.35); cursor: pointer;
+          display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px;
+          transition: background 0.15s;
+        }
+        .zone:hover { background: rgba(0, 210, 255, 0.35); }
+        #msg { font-size: 1.1rem; font-weight: 700; min-height: 28px; color: #38bdf8; }
+        button.reset-btn {
+          margin-top: 8px; padding: 8px 18px; border-radius: 8px; border: none;
+          background: #00b09b; color: #0b132b; font-weight: 800; cursor: pointer;
+        }
+      </style>
+    </head>
+    <body>
+      <div class="scorebar">
+        <span>⚽ Goals: <span id="goals">0</span></span>
+        <span>🧤 Saves: <span id="saves">0</span></span>
+        <span>🎯 Kicks: <span id="kicks">0</span>/5</span>
       </div>
-    </div>
-    <script>
-      const canvas = document.getElementById('pitch');
-      const ctx = canvas.getContext('2d');
-      let goals = 0, saves = 0, shooting = false;
-      const ball = { x: 300, y: 310, r: 12, vx: 0, vy: 0, targetX: 300, targetY: 310 };
-      const keeper = { x: 300, y: 95, w: 60, h: 20, targetX: 300 };
-
-      function draw() {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        ctx.strokeStyle = 'white'; ctx.lineWidth = 3;
-        ctx.strokeRect(120, 40, 360, 120);
-        ctx.fillStyle = 'rgba(255,255,255,0.2)';
-        ctx.fillRect(150, 20, 300, 70);
-        ctx.strokeRect(150, 20, 300, 70);
-        ctx.fillStyle = '#ff9800';
-        ctx.fillRect(keeper.x - keeper.w/2, keeper.y, keeper.w, keeper.h);
-        ctx.beginPath();
-        ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
-        ctx.fillStyle = 'white'; ctx.fill();
-        ctx.strokeStyle = 'black'; ctx.lineWidth = 2; ctx.stroke();
-      }
-
-      function update() {
-        if (shooting) {
-          ball.x += ball.vx; ball.y += ball.vy;
-          keeper.x += (keeper.targetX - keeper.x) * 0.18;
-          if (ball.y <= ball.targetY || ball.y <= 40) {
-            shooting = false;
-            const inGoal = ball.x > 150 && ball.x < 450 && ball.y < 100;
-            const hitKeeper = Math.abs(ball.x - keeper.x) < keeper.w/2 + 8;
-            if (inGoal && !hitKeeper) {
-              goals++; document.getElementById('goals').textContent = goals;
-            } else {
-              saves++; document.getElementById('saves').textContent = saves;
-            }
+      <div class="pitch">
+        <div class="goal">
+          <div class="zone" onclick="shoot(0)">Top Left</div>
+          <div class="zone" onclick="shoot(1)">Top Mid</div>
+          <div class="zone" onclick="shoot(2)">Top Right</div>
+          <div class="zone" onclick="shoot(3)">Low Left</div>
+          <div class="zone" onclick="shoot(4)">Low Mid</div>
+          <div class="zone" onclick="shoot(5)">Low Right</div>
+        </div>
+      </div>
+      <div id="msg">Click a target zone in the goal to shoot!</div>
+      <button class="reset-btn" onclick="resetGame()">Reset Shootout</button>
+      <script>
+        let goals = 0, saves = 0, kicks = 0;
+        function shoot(zone) {
+          if (kicks >= 5) return;
+          kicks++;
+          const keeper = Math.floor(Math.random() * 6);
+          if (zone === keeper) {
+            saves++;
+            document.getElementById('msg').innerText = '🧤 SAVED! The keeper guessed right!';
+          } else {
+            goals++;
+            document.getElementById('msg').innerText = '⚽ GOAL! Top bin finish!';
+          }
+          document.getElementById('goals').innerText = goals;
+          document.getElementById('saves').innerText = saves;
+          document.getElementById('kicks').innerText = kicks;
+          if (kicks === 5) {
+            document.getElementById('msg').innerText += ` — Final: ${goals}/5 scored!`;
           }
         }
-        draw();
-        requestAnimationFrame(update);
-      }
-
-      canvas.addEventListener('click', (e) => {
-        if (shooting) return;
-        const rect = canvas.getBoundingClientRect();
-        ball.targetX = e.clientX - rect.left;
-        ball.targetY = Math.min(e.clientY - rect.top, 85);
-        ball.vx = (ball.targetX - ball.x) / 18;
-        ball.vy = (ball.targetY - ball.y) / 18;
-        keeper.targetX = 180 + Math.random() * 240;
-        shooting = true;
-      });
-
-      function resetBall() {
-        shooting = false; ball.x = 300; ball.y = 310; keeper.x = 300; keeper.targetX = 300;
-      }
-      update();
-    </script>
+        function resetGame() {
+          goals = 0; saves = 0; kicks = 0;
+          document.getElementById('goals').innerText = 0;
+          document.getElementById('saves').innerText = 0;
+          document.getElementById('kicks').innerText = 0;
+          document.getElementById('msg').innerText = 'Click a target zone in the goal to shoot!';
+        }
+      </script>
+    </body>
+    </html>
     """
-    components.html(game_html, height=430)
+    components.html(penalty_html, height=340)
