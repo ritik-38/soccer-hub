@@ -1,6 +1,8 @@
 import streamlit as st
 import streamlit.components.v1 as components
 import requests
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 st.set_page_config(page_title="World Soccer Hub", page_icon="⚽", layout="wide")
 
@@ -18,22 +20,14 @@ st.markdown("""
         margin-bottom: 18px;
         border: 1px solid rgba(255,255,255,0.15);
     }
-    .hero-banner h1 {
-        margin: 0;
-        color: #ffffff;
-        font-size: 2rem;
-    }
-    .hero-banner p {
-        margin: 4px 0 0 0;
-        color: #d9f9f4;
-        font-size: 0.95rem;
-    }
+    .hero-banner h1 { margin: 0; color: #ffffff; font-size: 2rem; }
+    .hero-banner p { margin: 4px 0 0 0; color: #d9f9f4; font-size: 0.95rem; }
     .match-card {
         background: rgba(255, 255, 255, 0.06);
         border: 1px solid rgba(255, 255, 255, 0.12);
         border-radius: 12px;
         padding: 14px 18px;
-        margin-bottom: 8px;
+        margin-bottom: 10px;
     }
     .score-pill {
         background: #1c2541;
@@ -55,12 +49,31 @@ st.markdown("""
         font-size: 0.78rem;
         margin-top: 6px;
     }
+    .datetime-line {
+        text-align: center;
+        color: #a5f3fc;
+        font-size: 0.85rem;
+        margin-bottom: 8px;
+        font-weight: 600;
+    }
     .stat-box {
         background: rgba(0, 176, 155, 0.12);
         border-left: 3px solid #00d2ff;
         padding: 8px 12px;
         border-radius: 6px;
         margin: 4px 0;
+    }
+    .rating-high {
+        background: #00b09b; color: #0b132b; font-weight: 800;
+        padding: 2px 8px; border-radius: 6px; font-size: 0.85rem;
+    }
+    .rating-mid {
+        background: #f59e0b; color: #0b132b; font-weight: 800;
+        padding: 2px 8px; border-radius: 6px; font-size: 0.85rem;
+    }
+    .rating-low {
+        background: #ef4444; color: #ffffff; font-weight: 800;
+        padding: 2px 8px; border-radius: 6px; font-size: 0.85rem;
     }
 </style>
 """, unsafe_allow_html=True)
@@ -89,12 +102,33 @@ LEAGUES = {
     "Saudi Pro League": "ksa.1",
 }
 
+TIMEZONES = {
+    "Eastern Time (EST/EDT)": "America/New_York",
+    "Central Time (CST/CDT)": "America/Chicago",
+    "Pacific Time (PST/PDT)": "America/Los_Angeles",
+    "UK Time (GMT/BST)": "Europe/London",
+    "Central Europe (CET/CEST)": "Europe/Madrid",
+    "India Time (IST)": "Asia/Kolkata",
+    "UTC": "UTC",
+}
+
 # --- CACHED API HELPERS ---
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=120)
 def fetch_json(url):
     res = requests.get(url, timeout=10)
     res.raise_for_status()
     return res.json()
+
+def format_match_datetime(iso_date_str, tz_name):
+    """Converts ESPN UTC ISO string into a readable local date & time."""
+    if not iso_date_str:
+        return "Date/Time TBD"
+    try:
+        dt_utc = datetime.fromisoformat(iso_date_str.replace("Z", "+00:00"))
+        dt_local = dt_utc.astimezone(ZoneInfo(tz_name))
+        return dt_local.strftime("%a, %b %d, %Y • %I:%M %p %Z")
+    except Exception:
+        return iso_date_str[:10]
 
 def get_match_summary(league_code, event_id):
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/summary?event={event_id}"
@@ -103,153 +137,200 @@ def get_match_summary(league_code, event_id):
     except Exception:
         return None
 
+def parse_player_rating(player, did_win=False, did_draw=False):
+    """Estimate a 1.0–10.0 match rating from ESPN's available boxscore stats."""
+    rating = 6.5
+    if did_win:
+        rating += 0.3
+    elif not did_draw:
+        rating -= 0.2
+
+    stats_list = player.get("stats", [])
+    stats_map = {}
+    for s in stats_list:
+        name = s.get("name", "")
+        val = s.get("value", 0)
+        try:
+            stats_map[name] = float(val)
+        except Exception:
+            stats_map[name] = 0.0
+
+    goals = stats_map.get("totalGoals", stats_map.get("goals", 0))
+    assists = stats_map.get("goalAssists", stats_map.get("assists", 0))
+    shots_on = stats_map.get("shotsOnTarget", 0)
+    yellows = stats_map.get("yellowCards", 0)
+    reds = stats_map.get("redCards", 0)
+    saves = stats_map.get("saves", 0)
+    fouls = stats_map.get("foulsCommitted", 0)
+
+    rating += goals * 1.1
+    rating += assists * 0.7
+    rating += shots_on * 0.2
+    rating += saves * 0.25
+    rating -= yellows * 0.4
+    rating -= reds * 1.5
+    rating -= fouls * 0.08
+
+    rating = max(3.0, min(10.0, rating))
+    return round(rating, 1), stats_map
+
+def rating_badge_html(val):
+    cls = "rating-high" if val >= 7.5 else ("rating-mid" if val >= 6.3 else "rating-low")
+    return f"<span class='{cls}'>{val:.1f}</span>"
+
+def render_match_center(league_code, event_id, home_name, away_name, home_score, away_score, status_text, kickoff_str="", venue=""):
+    """Reusable full Match Center showing Date/Time, Stats, Key Events, Starting XI, Subs & Ratings."""
+    st.markdown('<div class="match-card">', unsafe_allow_html=True)
+    if kickoff_str:
+        st.markdown(f"<div class='datetime-line'>📅 {kickoff_str}</div>", unsafe_allow_html=True)
+
+    c1, c2, c3 = st.columns([3, 2, 3])
+    with c1:
+        st.markdown(f"### {home_name}")
+    with c2:
+        st.markdown(
+            f"<div class='score-pill'>{home_score} - {away_score}</div>"
+            f"<div style='text-align:center;'><span class='status-badge'>{status_text}</span></div>",
+            unsafe_allow_html=True,
+        )
+    with c3:
+        st.markdown(f"<h3 style='text-align:right;'>{away_name}</h3>", unsafe_allow_html=True)
+    if venue:
+        st.caption(f"📍 {venue}")
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    summary = get_match_summary(league_code, event_id)
+    if not summary:
+        st.warning("Detailed match report isn't available yet from ESPN for this match.")
+        return
+
+    # 1. Team Boxscore Stats
+    box_teams = summary.get("boxscore", {}).get("teams", [])
+    if len(box_teams) == 2:
+        st.markdown("#### 📈 Team Match Stats")
+        t1_stats = {s["label"]: s["displayValue"] for s in box_teams[0].get("statistics", [])}
+        t2_stats = {s["label"]: s["displayValue"] for s in box_teams[1].get("statistics", [])}
+        t1_name = box_teams[0]["team"]["displayName"]
+        t2_name = box_teams[1]["team"]["displayName"]
+        all_labels = list(dict.fromkeys(list(t1_stats.keys()) + list(t2_stats.keys())))
+        rows = [
+            {t1_name: t1_stats.get(lbl, "-"), "Stat": lbl, t2_name: t2_stats.get(lbl, "-")}
+            for lbl in all_labels
+        ]
+        if rows:
+            st.dataframe(rows, use_container_width=True, hide_index=True)
+
+    # 2. Key Events Timeline (Goals, Cards, Subs)
+    key_events = summary.get("keyEvents", [])
+    if key_events:
+        with st.expander("⏱️ Match Timeline (Goals, Cards & Subs)", expanded=True):
+            for ev in key_events:
+                clock = ev.get("clock", {}).get("displayValue", "")
+                text = ev.get("text", "")
+                if text:
+                    st.markdown(f"<div class='stat-box'><strong>{clock}</strong> — {text}</div>", unsafe_allow_html=True)
+
+    # 3. Starting XI, Substitutes & Player Ratings
+    rosters = summary.get("rosters", [])
+    if rosters:
+        st.markdown("#### 👥 Starting XI, Substitutes & Player Ratings")
+        st.caption("ℹ️ ESPN's free public API doesn't include official 1–10 ratings, so these ratings are automatically estimated from each player's match stats (goals, assists, shots, saves, cards, fouls & result).")
+
+        try:
+            hs_int = int(home_score)
+            as_int = int(away_score)
+        except Exception:
+            hs_int, as_int = 0, 0
+
+        rc1, rc2 = st.columns(2)
+        for idx, r in enumerate(rosters[:2]):
+            target_col = rc1 if idx == 0 else rc2
+            team_name = r.get("team", {}).get("displayName", "Team")
+            is_home = (r.get("homeAway") == "home") or (idx == 0)
+            did_win = (hs_int > as_int) if is_home else (as_int > hs_int)
+            did_draw = (hs_int == as_int)
+
+            players = r.get("roster", [])
+            starters = [p for p in players if p.get("starter", False)]
+            subs = [p for p in players if not p.get("starter", False)]
+
+            with target_col:
+                st.markdown(f"##### {team_name}")
+
+                st.markdown("**Starting XI**")
+                for p in starters:
+                    athlete = p.get("athlete", {}).get("displayName", "Unknown")
+                    jersey = p.get("jersey", "")
+                    pos = p.get("position", {}).get("abbreviation", "")
+                    subbed_out = " 🔻" if p.get("subbedOut", False) else ""
+                    rating, sm = parse_player_rating(p, did_win, did_draw)
+                    extras = []
+                    if sm.get("totalGoals", sm.get("goals", 0)) > 0:
+                        extras.append(f"⚽ {int(sm.get('totalGoals', sm.get('goals', 0)))}")
+                    if sm.get("goalAssists", sm.get("assists", 0)) > 0:
+                        extras.append(f"🅰️ {int(sm.get('goalAssists', sm.get('assists', 0)))}")
+                    if sm.get("yellowCards", 0) > 0:
+                        extras.append("🟨")
+                    if sm.get("redCards", 0) > 0:
+                        extras.append("🟥")
+                    extra_str = " ".join(extras)
+                    st.markdown(
+                        f"{rating_badge_html(rating)} **#{jersey} {athlete}** ({pos}){subbed_out} {extra_str}",
+                        unsafe_allow_html=True,
+                    )
+
+                if subs:
+                    st.markdown("**Substitutes**")
+                    for p in subs:
+                        athlete = p.get("athlete", {}).get("displayName", "Unknown")
+                        jersey = p.get("jersey", "")
+                        pos = p.get("position", {}).get("abbreviation", "")
+                        subbed_in = p.get("subbedIn", False)
+                        sub_tag = " 🔺 (Played)" if subbed_in else " (Unused)"
+                        if subbed_in:
+                            rating, sm = parse_player_rating(p, did_win, did_draw)
+                            st.markdown(
+                                f"{rating_badge_html(rating)} #{jersey} {athlete} ({pos}){sub_tag}",
+                                unsafe_allow_html=True,
+                            )
+                        else:
+                            st.caption(f"— #{jersey} {athlete} ({pos}){sub_tag}")
+    else:
+        st.info("Lineups & player stats aren't published yet for this match.")
+
 # --- SIDEBAR CONTROLS ---
 with st.sidebar:
-    st.markdown("## ⚽ League Selector")
-    selected_league = st.selectbox("Choose competition:", list(LEAGUES.keys()))
+    st.markdown("## ⚽ Controls")
+    selected_league = st.selectbox("Primary League / Cup:", list(LEAGUES.keys()))
     league_code = LEAGUES[selected_league]
+    selected_tz_label = st.selectbox("Match Timezone:", list(TIMEZONES.keys()))
+    tz_name = TIMEZONES[selected_tz_label]
     st.divider()
-    if st.button("🔄 Refresh Live Data", use_container_width=True):
+    if st.button("🔄 Refresh Data", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
-    st.caption("Data powered by ESPN public endpoints. Live ratings & stats depend on match coverage.")
+    st.caption("Powered by ESPN public endpoints.")
 
 # --- HERO HEADER ---
 st.markdown(f"""
 <div class="hero-banner">
     <h1>⚽ World Soccer Hub</h1>
-    <p>Currently viewing: <strong>{selected_league}</strong> • Live Scores, Match Stats, Team History & Standings</p>
+    <p>Viewing: <strong>{selected_league}</strong> • Times in <strong>{selected_tz_label}</strong></p>
 </div>
 """, unsafe_allow_html=True)
 
-tab_matches, tab_teams, tab_standings, tab_game = st.tabs([
-    "📺 Live Matches & Full Stats",
-    "🛡️ Teams & Past Matches",
+tab_team_center, tab_matches, tab_standings, tab_game = st.tabs([
+    "🛡️ Team → Competition → Match Center",
+    "📺 Live / Recent Matches",
     "🏆 Standings",
     "🎮 Penalty Game"
 ])
 
 # ==============================================================================
-# TAB 1: LIVE MATCHES & FULL STATS (INCLUDING PASSES, EVENTS, LINEUPS)
+# TAB 1: TEAM -> CHOOSE COMPETITION -> PICK MATCH (PAST OR UPCOMING) -> XI & RATINGS
 # ==============================================================================
-with tab_matches:
-    scoreboard_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/scoreboard"
-    try:
-        data = fetch_json(scoreboard_url)
-        events = data.get("events", [])
-
-        if not events:
-            st.info(f"No matches scheduled right now for **{selected_league}**. Try another league in the sidebar!")
-        else:
-            for event in events:
-                event_id = event["id"]
-                comp = event["competitions"][0]
-                status = event["status"]["type"]["shortDetail"]
-                venue = comp.get("venue", {}).get("fullName", "")
-                teams = comp["competitors"]
-                home = next((t for t in teams if t["homeAway"] == "home"), teams[0])
-                away = next((t for t in teams if t["homeAway"] == "away"), teams[1])
-
-                h_name = home["team"]["displayName"]
-                a_name = away["team"]["displayName"]
-                h_logo = home["team"].get("logo", "")
-                a_logo = away["team"].get("logo", "")
-                h_score = home.get("score", "0")
-                a_score = away.get("score", "0")
-
-                # Match Card Header
-                st.markdown('<div class="match-card">', unsafe_allow_html=True)
-                c1, c2, c3, c4, c5 = st.columns([0.8, 2.7, 2.0, 2.7, 0.8])
-                with c1:
-                    if h_logo:
-                        st.image(h_logo, width=48)
-                with c2:
-                    st.markdown(f"### {h_name}")
-                with c3:
-                    st.markdown(
-                        f"<div class='score-pill'>{h_score} - {a_score}</div>"
-                        f"<div style='text-align:center;'><span class='status-badge'>{status}</span></div>",
-                        unsafe_allow_html=True,
-                    )
-                with c4:
-                    st.markdown(f"<h3 style='text-align:right;'>{a_name}</h3>", unsafe_allow_html=True)
-                with c5:
-                    if a_logo:
-                        st.image(a_logo, width=48)
-                if venue:
-                    st.caption(f"📍 {venue}")
-                st.markdown('</div>', unsafe_allow_html=True)
-
-                # Expandable Full Match Report (Stats, Passes, Events, Lineups)
-                with st.expander(f"📊 Open full stats, passes & timeline: {h_name} vs {a_name}"):
-                    summary = get_match_summary(league_code, event_id)
-                    if not summary:
-                        st.caption("Detailed match stats aren't available yet for this game.")
-                    else:
-                        # 1. Team Boxscore Stats (Possession, Shots, Passes, Fouls, Corners, Cards)
-                        box_teams = summary.get("boxscore", {}).get("teams", [])
-                        if len(box_teams) == 2:
-                            st.markdown("#### 📈 Team Stats")
-                            t1_stats = {s["label"]: s["displayValue"] for s in box_teams[0].get("statistics", [])}
-                            t2_stats = {s["label"]: s["displayValue"] for s in box_teams[1].get("statistics", [])}
-                            t1_name = box_teams[0]["team"]["displayName"]
-                            t2_name = box_teams[1]["team"]["displayName"]
-
-                            all_labels = list(dict.fromkeys(list(t1_stats.keys()) + list(t2_stats.keys())))
-                            stat_rows = []
-                            for label in all_labels:
-                                stat_rows.append({
-                                    t1_name: t1_stats.get(label, "-"),
-                                    "Stat": label,
-                                    t2_name: t2_stats.get(label, "-"),
-                                })
-                            if stat_rows:
-                                st.dataframe(stat_rows, use_container_width=True, hide_index=True)
-                        else:
-                            # Fallback to basic scoreboard stats
-                            h_s = {s["name"]: s["displayValue"] for s in home.get("statistics", [])}
-                            a_s = {s["name"]: s["displayValue"] for s in away.get("statistics", [])}
-                            if h_s or a_s:
-                                st.write(f"**Possession:** {h_s.get('possessionPct', '-')}% vs {a_s.get('possessionPct', '-')}%")
-                                st.write(f"**Shots:** {h_s.get('totalShots', '-')} vs {a_s.get('totalShots', '-')}")
-                                st.write(f"**On Target:** {h_s.get('shotsOnTarget', '-')} vs {a_s.get('shotsOnTarget', '-')}")
-                            else:
-                                st.caption("Boxscore stats haven't been published for this match yet.")
-
-                        # 2. Key Events / Goals / Cards
-                        key_events = summary.get("keyEvents", [])
-                        if key_events:
-                            st.markdown("#### ⏱️ Key Events")
-                            for ev in key_events:
-                                clock = ev.get("clock", {}).get("displayValue", "")
-                                text = ev.get("text", "")
-                                if text:
-                                    st.markdown(f"<div class='stat-box'><strong>{clock}</strong> — {text}</div>", unsafe_allow_html=True)
-
-                        # 3. Lineups & Player Info (Note: ESPN public API doesn't publish 1–10 ratings)
-                        rosters = summary.get("rosters", [])
-                        if rosters:
-                            st.markdown("#### 👥 Lineups")
-                            rc1, rc2 = st.columns(2)
-                            for idx, r in enumerate(rosters[:2]):
-                                target_col = rc1 if idx == 0 else rc2
-                                with target_col:
-                                    st.markdown(f"**{r.get('team', {}).get('displayName', 'Team')}**")
-                                    players = r.get("roster", [])
-                                    for p in players[:11]:
-                                        athlete = p.get("athlete", {}).get("displayName", "Unknown")
-                                        jersey = p.get("jersey", "")
-                                        pos = p.get("position", {}).get("abbreviation", "")
-                                        st.caption(f"#{jersey} {athlete} ({pos})")
-                            st.caption("ℹ️ Note: Official 1–10 player match ratings aren't included in ESPN's free public API, so goals, passes, stats, and lineups are shown instead.")
-    except Exception as e:
-        st.error(f"Could not load scores right now: {e}")
-
-# ==============================================================================
-# TAB 2: TEAMS & PAST MATCHES
-# ==============================================================================
-with tab_teams:
-    st.subheader(f"🛡️ {selected_league} — Team Schedules & Past Matches")
+with tab_team_center:
+    st.subheader("Pick a Team, Competition & Match (Past or Upcoming)")
     teams_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/teams"
     try:
         t_data = fetch_json(teams_url)
@@ -259,40 +340,86 @@ with tab_teams:
             .get("teams", [])
         )
         if not team_items:
-            st.info("No team list available for this competition.")
+            st.info("No team list found for this competition. Try selecting a main league in the sidebar (like Premier League, LaLiga, Serie A, Bundesliga, or ISL).")
         else:
             team_map = {item["team"]["displayName"]: item["team"]["id"] for item in team_items}
-            chosen_team_name = st.selectbox("Select a team to view past matches & results:", sorted(team_map.keys()))
-            team_id = team_map[chosen_team_name]
+            col_a, col_b = st.columns(2)
+            with col_a:
+                chosen_team = st.selectbox("1️⃣ Choose a Team:", sorted(team_map.keys()))
+            with col_b:
+                chosen_comp_name = st.selectbox(
+                    "2️⃣ Choose Competition to Inspect:",
+                    list(LEAGUES.keys()),
+                    index=list(LEAGUES.keys()).index(selected_league),
+                )
+            team_id = team_map[chosen_team]
+            comp_code = LEAGUES[chosen_comp_name]
 
-            sched_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/teams/{team_id}/schedule"
+            sched_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{comp_code}/teams/{team_id}/schedule"
             sched_data = fetch_json(sched_url)
             events = sched_data.get("events", [])
 
             if not events:
-                st.info(f"No past or upcoming matches found for **{chosen_team_name}**.")
+                st.info(f"No matches found for **{chosen_team}** in **{chosen_comp_name}**.")
             else:
-                past_rows = []
+                match_options = {}
                 for ev in reversed(events):
-                    comp = ev["competitions"][0]
-                    date_str = ev.get("date", "")[:10]
-                    status_desc = ev["status"]["type"]["description"]
-                    comps = comp["competitors"]
+                    ev_id = ev["id"]
+                    kickoff_str = format_match_datetime(ev.get("date", ""), tz_name)
+                    status_desc = ev["status"]["type"]["shortDetail"]
+                    comps = ev["competitions"][0]["competitors"]
                     h = next((c for c in comps if c["homeAway"] == "home"), comps[0])
                     a = next((c for c in comps if c["homeAway"] == "away"), comps[1])
                     h_sc = h.get("score", {}).get("displayValue", "-") if isinstance(h.get("score"), dict) else h.get("score", "-")
                     a_sc = a.get("score", {}).get("displayValue", "-") if isinstance(a.get("score"), dict) else a.get("score", "-")
+                    label = f"{kickoff_str} | {h['team']['displayName']} {h_sc}-{a_sc} {a['team']['displayName']} ({status_desc})"
+                    match_options[label] = (
+                        ev_id,
+                        h['team']['displayName'],
+                        a['team']['displayName'],
+                        h_sc,
+                        a_sc,
+                        status_desc,
+                        kickoff_str,
+                        ev["competitions"][0].get("venue", {}).get("fullName", "")
+                    )
 
-                    past_rows.append({
-                        "Date": date_str,
-                        "Home": h["team"]["displayName"],
-                        "Score": f"{h_sc} - {a_sc}",
-                        "Away": a["team"]["displayName"],
-                        "Status": status_desc,
-                    })
-                st.dataframe(past_rows, use_container_width=True, hide_index=True)
+                selected_label = st.selectbox("3️⃣ Pick a Match to see Date/Time, Starting XI, Subs & Ratings:", list(match_options.keys()))
+                ev_id, hn, an, hs, as_, st_txt, ko_str, vn = match_options[selected_label]
+                st.divider()
+                render_match_center(comp_code, ev_id, hn, an, hs, as_, st_txt, ko_str, vn)
     except Exception:
-        st.info("Team schedule data isn't available for this cup/competition right now. Try a main league like Premier League, LaLiga, Serie A, Bundesliga, or ISL!")
+        st.info("Could not load matches for that team/competition combo. Try another competition in step 2!")
+
+# ==============================================================================
+# TAB 2: LIVE / RECENT MATCHES
+# ==============================================================================
+with tab_matches:
+    scoreboard_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/scoreboard"
+    try:
+        data = fetch_json(scoreboard_url)
+        events = data.get("events", [])
+        if not events:
+            st.info(f"No matches scheduled right now for **{selected_league}**. Use the first tab to browse past & upcoming matches!")
+        else:
+            for event in events:
+                ev_id = event["id"]
+                kickoff_str = format_match_datetime(event.get("date", ""), tz_name)
+                comp = event["competitions"][0]
+                status = event["status"]["type"]["shortDetail"]
+                venue = comp.get("venue", {}).get("fullName", "")
+                teams = comp["competitors"]
+                home = next((t for t in teams if t["homeAway"] == "home"), teams[0])
+                away = next((t for t in teams if t["homeAway"] == "away"), teams[1])
+                h_name = home["team"]["displayName"]
+                a_name = away["team"]["displayName"]
+                h_score = home.get("score", "0")
+                a_score = away.get("score", "0")
+
+                with st.expander(f"📅 {kickoff_str}  |  {h_name} {h_score} - {a_score} {a_name}  ({status})"):
+                    render_match_center(league_code, ev_id, h_name, a_name, h_score, a_score, status, kickoff_str, venue)
+    except Exception as e:
+        st.error(f"Could not load scores right now: {e}")
 
 # ==============================================================================
 # TAB 3: STANDINGS
