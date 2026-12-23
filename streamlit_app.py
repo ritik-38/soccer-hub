@@ -1,4 +1,5 @@
 import json
+from urllib.parse import quote_plus
 import streamlit as st
 import streamlit.components.v1 as components
 import requests
@@ -564,6 +565,47 @@ def render_match_center(league_code, event_id, home_name, away_name, home_score,
         st.warning("Detailed match report isn't available yet from ESPN for this match.")
         return
 
+    # 0. Match Highlights (ESPN Video Clips + YouTube Fallback)
+    videos = summary.get("videos", [])
+    with st.expander("🎬 Match Highlights", expanded=True):
+        if videos:
+            vid_cols = st.columns(min(len(videos), 3))
+            for idx, v in enumerate(videos[:6]):
+                col = vid_cols[idx % len(vid_cols)]
+                with col:
+                    title = v.get("headline") or v.get("title") or "Match Highlight"
+                    thumb = v.get("thumbnail", "")
+                    duration = v.get("duration", 0)
+                    links = v.get("links", {})
+                    web_url = (links.get("web") or {}).get("href", "")
+                    mp4_url = (
+                        (links.get("source") or {}).get("HD", {}).get("href")
+                        or (links.get("source") or {}).get("href")
+                        or ""
+                    )
+
+                    if mp4_url and mp4_url.endswith(".mp4"):
+                        st.video(mp4_url)
+                    elif thumb:
+                        st.image(thumb, use_container_width=True)
+
+                    dur_str = f" ({int(duration)//60}:{int(duration)%60:02d})" if duration else ""
+                    st.caption(f"**{title}**{dur_str}")
+                    if web_url:
+                        st.link_button("▶️ Watch on ESPN", web_url, use_container_width=True)
+        else:
+            st.caption("No direct ESPN video clip is available for this match yet.")
+
+        search_date = kickoff_str.split("•")[0].strip() if kickoff_str else ""
+        yt_query = quote_plus(f"{home_name} vs {away_name} {search_date} highlights")
+        yt_url = f"https://www.youtube.com/results?search_query={yt_query}"
+        st.link_button(
+            f"🔎 Search Highlights on YouTube: {home_name} vs {away_name}",
+            yt_url,
+            use_container_width=True,
+        )
+
+    # 1. Team Boxscore Stats
     box_teams = summary.get("boxscore", {}).get("teams", [])
     if len(box_teams) == 2:
         st.markdown("#### 📈 Team Match Stats")
@@ -576,6 +618,7 @@ def render_match_center(league_code, event_id, home_name, away_name, home_score,
         if rows:
             st.dataframe(rows, use_container_width=True, hide_index=True)
 
+    # 2. Key Events Timeline
     key_events = summary.get("keyEvents", [])
     if key_events:
         with st.expander("⏱️ Match Timeline (Goals, Cards & Subs)", expanded=True):
@@ -585,6 +628,7 @@ def render_match_center(league_code, event_id, home_name, away_name, home_score,
                 if text:
                     st.markdown(f"<div class='stat-box'><strong>{clock}</strong> — {text}</div>", unsafe_allow_html=True)
 
+    # 3. Starting XI, Substitutes & Player Ratings
     rosters = summary.get("rosters", [])
     if rosters:
         st.markdown("#### 👥 Starting XI, Substitutes & Player Ratings")
