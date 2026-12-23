@@ -1,3 +1,4 @@
+import json
 import streamlit as st
 import streamlit.components.v1 as components
 import requests
@@ -28,16 +29,6 @@ st.markdown("""<style>
 .form-w { background: #1e8e3e; }
 .form-d { background: #5f6368; }
 .form-l { background: #d93025; }
-.bracket-wrap { display: flex; gap: 24px; overflow-x: auto; padding: 14px 6px 20px 6px; align-items: stretch; }
-.bracket-round { min-width: 240px; flex: 1; display: flex; flex-direction: column; justify-content: space-around; gap: 14px; }
-.bracket-round-title { text-align: center; color: #00d2ff; font-weight: 800; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.06em; padding-bottom: 6px; border-bottom: 2px solid rgba(0,210,255,0.35); margin-bottom: 4px; }
-.bracket-match { background: #1a1d24; border: 1px solid rgba(255,255,255,0.14); border-radius: 10px; overflow: hidden; }
-.bracket-meta { background: rgba(255,255,255,0.05); color: #9aa0a6; font-size: 0.72rem; padding: 4px 10px; display: flex; justify-content: space-between; }
-.bracket-team { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-top: 1px solid rgba(255,255,255,0.06); font-size: 0.88rem; }
-.bracket-team-left { display: flex; align-items: center; gap: 8px; }
-.bracket-crest { width: 20px; height: 20px; object-fit: contain; }
-.bracket-winner { color: #00e676; font-weight: 800; }
-.bracket-score { font-weight: 800; min-width: 18px; text-align: right; }
 .match-card { background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 12px; padding: 14px 18px; margin-bottom: 10px; }
 .score-pill { background: #1c2541; border: 1px solid #00d2ff; color: #ffffff; padding: 6px 14px; border-radius: 10px; font-size: 1.5rem; font-weight: 800; text-align: center; }
 .status-badge { display: inline-block; background: #00b09b; color: #0b132b; font-weight: 700; padding: 2px 10px; border-radius: 999px; font-size: 0.78rem; margin-top: 6px; }
@@ -251,8 +242,8 @@ def _round_sort_key(round_name):
     return 0
 
 def render_knockout_bracket(league_code, league_name, tz_name, team_map):
-    """Renders a visual horizontal knockout bracket grouped by round."""
-    st.caption(f"Knockout Bracket — **{league_name}**")
+    """Renders a real tournament bracket with SVG connector lines between rounds."""
+    st.caption(f"Tournament Bracket — **{league_name}**")
     events = get_knockout_events(league_code)
     if not events:
         st.info(f"No bracket matches found for **{league_name}** right now.")
@@ -280,9 +271,10 @@ def render_knockout_bracket(league_code, league_name, tz_name, team_map):
 
     sorted_round_names = sorted(rounds.keys(), key=_round_sort_key)
 
-    cols_html = ""
+    bracket_data = []
+    max_matches_in_round = 1
     for r_name in sorted_round_names:
-        matches_html = ""
+        r_matches = []
         for ev in rounds[r_name]:
             comp = (ev.get("competitions") or [{}])[0]
             comps = comp.get("competitors", [])
@@ -290,29 +282,221 @@ def render_knockout_bracket(league_code, league_name, tz_name, team_map):
                 continue
             h = next((c for c in comps if c.get("homeAway") == "home"), comps[0])
             a = next((c for c in comps if c.get("homeAway") == "away"), comps[1])
-
-            h_name = h.get("team", {}).get("shortDisplayName") or h.get("team", {}).get("displayName", "TBD")
-            a_name = a.get("team", {}).get("shortDisplayName") or a.get("team", {}).get("displayName", "TBD")
-            h_logo = h.get("team", {}).get("logo", "")
-            a_logo = a.get("team", {}).get("logo", "")
-            h_sc = h.get("score", "-")
-            a_sc = a.get("score", "-")
-            h_win = h.get("winner", False)
-            a_win = a.get("winner", False)
-
             status_txt, _ = get_event_status(ev)
             ko_short = format_match_datetime(ev.get("date", ""), tz_name).split("•")[0].strip()
 
-            h_cls = "bracket-winner" if h_win else ""
-            a_cls = "bracket-winner" if a_win else ""
-            h_img = f'<img src="{h_logo}" class="bracket-crest" />' if h_logo else ""
-            a_img = f'<img src="{a_logo}" class="bracket-crest" />' if a_logo else ""
+            r_matches.append({
+                "meta_left": ko_short,
+                "meta_right": status_txt,
+                "h_name": h.get("team", {}).get("shortDisplayName") or h.get("team", {}).get("displayName", "TBD"),
+                "h_logo": h.get("team", {}).get("logo", ""),
+                "h_score": str(h.get("score", "-")),
+                "h_win": bool(h.get("winner", False)),
+                "a_name": a.get("team", {}).get("shortDisplayName") or a.get("team", {}).get("displayName", "TBD"),
+                "a_logo": a.get("team", {}).get("logo", ""),
+                "a_score": str(a.get("score", "-")),
+                "a_win": bool(a.get("winner", False)),
+            })
+        if r_matches:
+            max_matches_in_round = max(max_matches_in_round, len(r_matches))
+            bracket_data.append({"name": r_name, "matches": r_matches})
 
-            matches_html += f'<div class="bracket-match"><div class="bracket-meta"><span>{ko_short}</span><span>{status_txt}</span></div><div class="bracket-team {h_cls}"><div class="bracket-team-left">{h_img}<span>{h_name}</span></div><span class="bracket-score">{h_sc}</span></div><div class="bracket-team {a_cls}"><div class="bracket-team-left">{a_img}<span>{a_name}</span></div><span class="bracket-score">{a_sc}</span></div></div>'
+    if not bracket_data:
+        st.info(f"No bracket matches found for **{league_name}** right now.")
+        return
 
-        cols_html += f'<div class="bracket-round"><div class="bracket-round-title">{r_name}</div>{matches_html}</div>'
+    frame_height = max(320, min(900, max_matches_in_round * 118 + 90))
+    data_json = json.dumps(bracket_data)
 
-    st.markdown(f'<div class="bracket-wrap">{cols_html}</div>', unsafe_allow_html=True)
+    bracket_html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+    <style>
+      body {{
+        margin: 0;
+        padding: 12px;
+        background: #0f172a;
+        color: #f0f4f8;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        overflow-x: auto;
+      }}
+      #bracket-stage {{
+        position: relative;
+        display: flex;
+        align-items: stretch;
+        gap: 48px;
+        min-height: 240px;
+        padding: 8px 12px;
+      }}
+      #connector-svg {{
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        z-index: 0;
+      }}
+      .round-col {{
+        position: relative;
+        z-index: 1;
+        min-width: 225px;
+        display: flex;
+        flex-direction: column;
+      }}
+      .round-title {{
+        text-align: center;
+        color: #38bdf8;
+        font-weight: 800;
+        font-size: 12px;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        padding-bottom: 8px;
+        margin-bottom: 12px;
+        border-bottom: 2px solid rgba(56, 189, 248, 0.35);
+      }}
+      .round-matches {{
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-around;
+        gap: 18px;
+      }}
+      .match-box {{
+        background: #1e293b;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 10px;
+        overflow: hidden;
+        box-shadow: 0 4px 12px rgba(0,0,0,0.35);
+      }}
+      .match-meta {{
+        background: rgba(255,255,255,0.06);
+        color: #94a3b8;
+        font-size: 11px;
+        padding: 4px 10px;
+        display: flex;
+        justify-content: space-between;
+      }}
+      .team-row {{
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 7px 10px;
+        border-top: 1px solid rgba(255,255,255,0.07);
+        font-size: 13px;
+      }}
+      .team-left {{
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }}
+      .crest {{
+        width: 20px;
+        height: 20px;
+        object-fit: contain;
+      }}
+      .winner {{
+        color: #4ade80;
+        font-weight: 800;
+      }}
+      .score {{
+        font-weight: 800;
+        min-width: 18px;
+        text-align: right;
+      }}
+    </style>
+    </head>
+    <body>
+      <div id="bracket-stage">
+        <svg id="connector-svg"></svg>
+      </div>
+      <script>
+        const rounds = {data_json};
+        const stage = document.getElementById('bracket-stage');
+        const svg = document.getElementById('connector-svg');
+        const colNodes = [];
+
+        rounds.forEach((round) => {{
+          const col = document.createElement('div');
+          col.className = 'round-col';
+
+          const title = document.createElement('div');
+          title.className = 'round-title';
+          title.textContent = round.name;
+          col.appendChild(title);
+
+          const list = document.createElement('div');
+          list.className = 'round-matches';
+          const matchEls = [];
+
+          round.matches.forEach(m => {{
+            const box = document.createElement('div');
+            box.className = 'match-box';
+            const hImg = m.h_logo ? `<img class="crest" src="${{m.h_logo}}" />` : '';
+            const aImg = m.a_logo ? `<img class="crest" src="${{m.a_logo}}" />` : '';
+            box.innerHTML = `
+              <div class="match-meta"><span>${{m.meta_left}}</span><span>${{m.meta_right}}</span></div>
+              <div class="team-row ${{m.h_win ? 'winner' : ''}}">
+                <div class="team-left">${{hImg}}<span>${{m.h_name}}</span></div>
+                <span class="score">${{m.h_score}}</span>
+              </div>
+              <div class="team-row ${{m.a_win ? 'winner' : ''}}">
+                <div class="team-left">${{aImg}}<span>${{m.a_name}}</span></div>
+                <span class="score">${{m.a_score}}</span>
+              </div>
+            `;
+            list.appendChild(box);
+            matchEls.push(box);
+          }});
+
+          col.appendChild(list);
+          stage.appendChild(col);
+          colNodes.push(matchEls);
+        }});
+
+        function drawLines() {{
+          const stageRect = stage.getBoundingClientRect();
+          svg.setAttribute('width', stage.scrollWidth);
+          svg.setAttribute('height', stage.scrollHeight);
+          svg.innerHTML = '';
+
+          for (let r = 0; r < colNodes.length - 1; r++) {{
+            const curr = colNodes[r];
+            const next = colNodes[r + 1];
+
+            curr.forEach((box, idx) => {{
+              const targetIdx = Math.min(Math.floor(idx / 2), next.length - 1);
+              const target = next[targetIdx];
+              if (!target) return;
+
+              const a = box.getBoundingClientRect();
+              const b = target.getBoundingClientRect();
+
+              const x1 = a.right - stageRect.left;
+              const y1 = a.top + a.height / 2 - stageRect.top;
+              const x2 = b.left - stageRect.left;
+              const y2 = b.top + b.height / 2 - stageRect.top;
+              const midX = x1 + (x2 - x1) / 2;
+
+              const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+              path.setAttribute('d', `M ${{x1}} ${{y1}} H ${{midX}} V ${{y2}} H ${{x2}}`);
+              path.setAttribute('fill', 'none');
+              path.setAttribute('stroke', '#38bdf8');
+              path.setAttribute('stroke-width', '2');
+              path.setAttribute('stroke-opacity', '0.65');
+              svg.appendChild(path);
+            }});
+          }}
+        }}
+
+        setTimeout(drawLines, 80);
+        window.addEventListener('resize', drawLines);
+      </script>
+    </body>
+    </html>
+    """
+    components.html(bracket_html, height=frame_height, scrolling=True)
 
 def get_match_summary(league_code, event_id):
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/summary?event={event_id}"
@@ -487,7 +671,7 @@ tab_standings_team, tab_matches, tab_game = st.tabs([
 ])
 
 # ==============================================================================
-# TAB 1: REAL-STYLE STANDINGS OR AUTOMATIC KNOCKOUT BRACKET + TEAM MATCHES
+# TAB 1: REAL-STYLE STANDINGS OR AUTOMATIC SVG KNOCKOUT BRACKET + TEAM MATCHES
 # ==============================================================================
 with tab_standings_team:
     st.subheader(f"🏆 {selected_league}")
